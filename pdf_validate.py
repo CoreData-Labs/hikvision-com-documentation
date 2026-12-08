@@ -132,4 +132,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":  # Only run when executed directly, not when imported
-    sys.exit(main())
+    while True:
+        sys.exit(main())
