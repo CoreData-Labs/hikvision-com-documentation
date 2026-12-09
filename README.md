@@ -601,7 +601,7 @@ This repository pairs the documentation collection with lightweight Python and s
 | `main.py`         | Primary browser-automated collection script (using Playwright) to discover product documentation pages and download PDF assets.                                |
 | `pdf_validate.py` | Integrity verification utility (using PyMuPDF) that inspects downloaded files to confirm valid PDF headers, readable page trees, and non-corrupted structures. |
 | `upload.sh`       | Shell automation helper for staging, committing, and pushing updated documentation batches to Git storage.                                                     |
-| `.gitignore`      | Configures Git exclusions (such as Python virtual environments `venv/`, `__pycache__/`, temporary logs, and OS artifacts).                                     |
+| `.gitignore`      | Configures Git exclusions (such as Python virtual environments `.venv/`, `venv/`, `__pycache__/`, temporary logs, and OS artifacts).                           |
 | `LICENSE`         | Open-source MIT License governing the repository's automation scripts and code.                                                                                |
 | `README.md`       | Comprehensive project guide, technical reference, roadmap, and contributor handbook.                                                                           |
 
@@ -624,73 +624,59 @@ Follow these steps to clone the archive, inspect the collection locally, or run 
 
 - **Git** (`2.30+` recommended)
 - **Python** (`3.9+` recommended)
-- **Disk Space:** Sufficient storage for the `PDFs/` collection plus Chromium browser binaries ($\approx 400\text{ MB}$) if running `main.py`
-- **Operating System:** Linux, macOS, or Windows (WSL2 or PowerShell)
+- **Disk Space:** Sufficient storage for the `PDFs/` collection plus Chromium/Firefox browser binaries ($\approx 400\text{ MB}$–$700\text{ MB}$) if running `main.py`
+- **Operating System:** Linux (Debian/Ubuntu recommended for `apt-get`), macOS, or Windows (WSL2 or PowerShell)
 
-### 1. 📥 Clone the Repository
+### ⚙️ Install the requirements and run the script
 
 ```bash
-git clone https://github.com/PrajwalKoirala638/hikvision-com-documentation.git
+# Install required applications
+sudo apt-get install bash git ghostscript coreutils util-linux findutils grep sed gawk psmisc openssh-client ca-certificates python3 python3-pip python3-venv python3-lxml python3-psutil iputils-ping xvfb nodejs -y
+
+# Clone the repository
+git clone --depth 1 https://github.com/PrajwalKoirala638/hikvision-com-documentation
+
+# Enter the folder
 cd hikvision-com-documentation
-```
 
-_(Tip: For a faster, lightweight clone without full Git commit history, use `git clone --depth 1 https://github.com/PrajwalKoirala638/hikvision-com-documentation.git`.)_
+# Create a virtual environment
+python3 -m venv .venv
 
-### 2. 🐍 Create & Activate a Python Virtual Environment
+# Activate the virtual environment
+source .venv/bin/activate
 
-Isolating dependencies keeps your system Python clean:
+# Install the Python packages required by the project.
+pip install -r requirements.txt
 
-```bash
-python3 -m venv venv
-```
+# Install the required Python packages
+pip install playwright
 
-**On Linux / macOS:**
+# Install Playwright system dependencies
+playwright install --with-deps
 
-```bash
-source venv/bin/activate
-```
-
-**On Windows (PowerShell):**
-
-```powershell
-venv\Scripts\Activate.ps1
-```
-
-**On Windows (Command Prompt):**
-
-```cmd
-venv\Scripts\activate.bat
-```
-
-### 3. 📦 Install Dependencies & Playwright Browser
-
-```bash
-pip install --upgrade pip
-pip install playwright pymupdf
+# Install Playwright Chromium
 playwright install chromium
+
+# Install Playwright Firefox
+playwright install firefox
+
+# Run the script
+python3 main.py
 ```
 
-> 💡 **Linux Users:** If Playwright reports missing system shared libraries when launching Chromium, run `playwright install-deps chromium` to install required OS packages automatically.
+> 💡 **Note:** Before executing `main.py`, review its configuration variables (target URLs, output paths, request delays, and concurrency limits) to ensure polite, rate-limited behavior.
 
-### 4. ▶️ Run the Documentation Collector
-
-Before executing `main.py`, review its configuration variables (target URLs, output paths, request delays, and concurrency limits) to ensure polite, rate-limited behavior:
-
-```bash
-python main.py
-```
-
-### 5. 🔍 Validate Downloaded PDFs
+### 🔍 Validate Downloaded PDFs
 
 Run the validation script to verify that every file in `PDFs/` opens cleanly and contains valid PDF structure:
 
 ```bash
-python pdf_validate.py
+python3 pdf_validate.py
 ```
 
 > ⚠️ **Important Safety Warning:** Inspect `pdf_validate.py` before running it! If the script is configured to automatically delete corrupted or zero-byte files, make sure you have a backup copy of `PDFs/` beforehand.
 
-### 6. 📤 Stage & Upload Updates
+### 📤 Stage & Upload Updates
 
 ```bash
 bash upload.sh
