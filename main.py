@@ -1,6 +1,7 @@
 """Hikvision resource-center PDF scraper (Playwright + SQLite).
 
 Usage:
+    python main.py                      # products first, then solutions
     python main.py products             # only products (Next-button pagination)
     python main.py solutions            # only solutions (infinite scroll)
 
@@ -1382,9 +1383,10 @@ def parse_arguments(
     )  # Create the parser.
     parser.add_argument(
         "target",
+        nargs="?",
         choices=list(TARGETS),
-        help="what to scrape: products (pagination) or solutions (infinite scroll)",
-    )  # The only argument: which target.
+        help="optional: products (pagination) or solutions (infinite scroll); omit to run products, then solutions",
+    )  # The only argument: which single target (omit it to run both).
     return parser.parse_args(argument_list)  # Parse and return.
 
 
@@ -1398,7 +1400,11 @@ def main(
     configure_logging(
         settings.verbose
     )  # Set up logging first so everything else can log.
-    selected_targets = [TARGETS[arguments.target]]  # Exactly one target per run.
+    selected_targets = (
+        list(TARGETS.values())
+        if arguments.target is None
+        else [TARGETS[arguments.target]]
+    )  # No argument: every target in order (products, then solutions).
     try:  # Allow a clean stop with Ctrl+C.
         return asyncio.run(
             run(settings, selected_targets)
