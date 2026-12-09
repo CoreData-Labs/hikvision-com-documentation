@@ -111,6 +111,9 @@ class ScraperSettings:  # Every tunable value in one place.
     headless: bool = False  # False = visible browser window.
     verbose: bool = False  # True = also log DEBUG messages.
     browser_timeout_ms: int = 60_000  # Default Playwright timeout in milliseconds.
+    navigation_timeout_ms: int = (
+        120_000  # Longer timeout for loading a listing page (the site can be slow after heavy use).
+    )
     entries_wait_seconds: int = (
         45  # How long to wait for the list to render after loading.
     )
@@ -791,12 +794,34 @@ async def open_listing(
             attempt,
             settings.empty_render_retries,
         )  # Log the attempt.
-        response = await page.goto(
-            target.url, wait_until="domcontentloaded"
-        )  # Load the page without waiting for every asset.
+        try:  # A slow page load must not abort the whole target.
+            response = await page.goto(
+                target.url, wait_until="commit", timeout=settings.navigation_timeout_ms
+            )  # Return as soon as the server starts answering; scripts and ads can finish later.
+        except PlaywrightTimeoutError:  # The server did not answer in time.
+            logger.warning(
+                "Loading the listing timed out after %ds (attempt %d/%d).",
+                settings.navigation_timeout_ms // 1000,
+                attempt,
+                settings.empty_render_retries,
+            )  # Say what happened.
+            await asyncio.sleep(
+                10 * attempt
+            )  # Give the site a moment to recover, longer after each failure.
+            continue  # Try loading it again.
         logger.info(
             "HTTP status: %s.", response.status if response else "n/a"
         )  # Log the HTTP status.
+        try:  # Best effort: let the document finish parsing so the list can render.
+            await page.wait_for_load_state(
+                "domcontentloaded", timeout=30_000
+            )  # Wait up to 30 seconds.
+        except (
+            PlaywrightTimeoutError
+        ):  # Still loading; the polling below copes with that.
+            logger.debug(
+                "Page is still loading; continuing anyway."
+            )  # Note it quietly.
         await dismiss_cookie_banner(
             page
         )  # Clear any consent overlay before reading the list.
@@ -825,7 +850,7 @@ async def open_listing(
         )  # Log evidence for troubleshooting (no files).
         await asyncio.sleep(5 * attempt)  # Back off a little longer after each failure.
     raise RuntimeError(  # All retries failed: this is an error, not a clean finish.
-        f"'{target.name}' listing rendered 0 PDF links after {settings.empty_render_retries} attempts. "  # First half of the message.
+        f"'{target.name}' listing could not be loaded or rendered after {settings.empty_render_retries} attempts. "  # First half of the message.
         "See the WARNING lines above for the page title and visible text."  # Point to the logged diagnostics.
     )  # End of the raise.
 
@@ -1012,6 +1037,11 @@ class PdfDownloader:  # Downloads PDFs and records the results.
             settings.download_concurrency
         )  # Cap on simultaneous downloads.
 
+    def is_known(self, link: PdfLink) -> bool:  # Have we already downloaded this PDF?
+        return self.manifest.contains(link.key) or self.database.is_stored(
+            link.key
+        )  # Known from an earlier run (manifest) or already stored (database).
+
     async def fetch_pdf_bytes(
         self, link: PdfLink
     ) -> bytes:  # Download one PDF's bytes with retries.
@@ -1068,9 +1098,9 @@ class PdfDownloader:  # Downloads PDFs and records the results.
     async def download_link(
         self, link: PdfLink, target_name: str, progress: BatchProgress
     ) -> DownloadResult:  # Process one PDF: skip, download or fail.
-        if self.manifest.contains(link.key) or self.database.is_stored(
-            link.key
-        ):  # Downloaded in an earlier run (manifest) or already stored (database).
+        if self.is_known(
+            link
+        ):  # Safety net: the crawl already filters these out before downloading.
             logger.debug(
                 "[%d/%d] Already stored, skipping: %s",
                 progress.advance(),
@@ -1193,20 +1223,35 @@ async def crawl_target(
             )  # Remember the new ones by their stable id.
             statistics.batches = batch_number  # Update the counter.
             statistics.links_found = len(seen_keys)  # Update the unique-link counter.
+            known_links: list[PdfLink] = (
+                []
+            )  # PDFs we already downloaded in an earlier run.
+            new_links: list[PdfLink] = []  # PDFs that still need downloading.
+            for link in fresh_links:  # Sort each link into one of the two groups.
+                if downloader.is_known(
+                    link
+                ):  # Already in the manifest or the database.
+                    known_links.append(link)  # Skip it: no request is made.
+                else:  # Not seen before.
+                    new_links.append(link)  # Download it.
             logger.info(
-                "========== %s %d: %d links on screen, %d new to this run ==========",
+                "========== %s %d: %d links on screen, %d to download, %d already downloaded (skipped) ==========",
                 batch_label,
                 batch_number,
                 len(links),
-                len(fresh_links),
+                len(new_links),
+                len(known_links),
             )  # Banner for this page or batch.
             if not links:  # A page with no PDFs at all is suspicious.
                 logger.warning(
                     "This %s contained no PDF links.", batch_label
                 )  # Make it visible.
-            results = await downloader.download_batch(
-                fresh_links, target.name
-            )  # Download everything new.
+            results = [
+                DownloadResult(link, DownloadOutcome.SKIPPED) for link in known_links
+            ]  # Count the skipped PDFs in the totals.
+            results += await downloader.download_batch(
+                new_links, target.name
+            )  # Download only what is new.
             failed_links = [
                 result.link
                 for result in results
@@ -1231,7 +1276,7 @@ async def crawl_target(
                 results
             )  # Tally the batch.
             logger.info(  # Batch summary line.
-                "Finished %s %d in %s: %d downloaded, %d already known, %d failed. Totals: found=%d downloaded=%d (%s) skipped=%d failed=%d",  # Format.
+                "Finished %s %d in %s: %d downloaded, %d skipped (already downloaded), %d failed. Totals: found=%d downloaded=%d (%s) skipped=%d failed=%d",  # Format.
                 batch_label,
                 batch_number,
                 format_duration(
