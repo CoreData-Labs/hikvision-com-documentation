@@ -618,71 +618,40 @@ Manually clicking through hundreds of product pages leads to missed revisions, b
 
 ## 14. 🚀 Step-by-Step Getting Started Guide
 
-Follow these steps to clone the archive, inspect the collection locally, or run the automation scripts on your own machine.
+Follow these steps to clone the archive and run the collector headlessly on a server without a desktop environment.
 
-### 📋 Prerequisites
-
-- **Git** (`2.30+` recommended)
-- **Python** (`3.9+` recommended)
-- **Disk Space:** Sufficient storage for the `PDFs/` collection plus Chromium/Firefox browser binaries ($\approx 400\text{ MB}$–$700\text{ MB}$) if running `main.py`
-- **Operating System:** Linux (Debian/Ubuntu recommended for `apt-get`), macOS, or Windows (WSL2 or PowerShell)
-
-### ⚙️ Install the requirements and run the script
+### 🖥️ Run Headlessly on a Server (No Desktop)
 
 ```bash
-# Install required applications
-sudo apt-get install bash git ghostscript coreutils util-linux findutils grep sed gawk psmisc openssh-client ca-certificates python3 python3-pip python3-venv python3-lxml python3-psutil iputils-ping xvfb nodejs -y
+# 1. Start a persistent session on the server
+tmux new -s hikvision-archive
 
-# Clone the repository
+# 2. Clone the repository and enter the directory
 git clone --depth 1 https://github.com/PrajwalKoirala638/hikvision-com-documentation
-
-# Enter the folder
 cd hikvision-com-documentation
 
-# Create a virtual environment
+# 3. Create and activate the virtual environment
 python3 -m venv .venv
-
-# Activate the virtual environment
 source .venv/bin/activate
 
-# Install the Python packages required by the project.
-pip install -r requirements.txt
+# 4. Install system dependencies and Python packages
+sudo apt-get update && sudo apt-get install -y \
+  bash git ghostscript coreutils util-linux findutils grep sed gawk psmisc \
+  openssh-client ca-certificates python3 python3-pip python3-venv \
+  python3-lxml python3-psutil iputils-ping xvfb nodejs tmux \
+  libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+  libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2
 
-# Install the required Python packages
-pip install playwright
-
-# Install Playwright system dependencies
-playwright install --with-deps
-
-# Install Playwright Chromium
+pip install --upgrade pip
+pip install -r requirements.txt playwright pymupdf
 playwright install chromium
+playwright install-deps chromium
 
-# Install Playwright Firefox
-playwright install firefox
-
-# Run the script
+# 5. Run the collector headlessly (or wrap with xvfb-run if a virtual display is needed)
 python3 main.py
+# Optional virtual framebuffer fallback:
+# xvfb-run -a python3 main.py
 ```
-
-> 💡 **Note:** Before executing `main.py`, review its configuration variables (target URLs, output paths, request delays, and concurrency limits) to ensure polite, rate-limited behavior.
-
-### 🔍 Validate Downloaded PDFs
-
-Run the validation script to verify that every file in `PDFs/` opens cleanly and contains valid PDF structure:
-
-```bash
-python3 pdf_validate.py
-```
-
-> ⚠️ **Important Safety Warning:** Inspect `pdf_validate.py` before running it! If the script is configured to automatically delete corrupted or zero-byte files, make sure you have a backup copy of `PDFs/` beforehand.
-
-### 📤 Stage & Upload Updates
-
-```bash
-bash upload.sh
-```
-
-> 🔍 **Pre-Flight Check:** Always read `upload.sh` before running it to verify Git remote targets, commit message behavior, and large-file handling.
 
 ---
 
