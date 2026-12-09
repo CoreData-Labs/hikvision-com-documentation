@@ -57,7 +57,7 @@ PAGE_CHANGE_ATTEMPTS = 3  # How many times to click Next if the content doesn't 
 EMPTY_RENDER_RETRIES = 3  # How many times to reload a listing that renders empty.
 DOWNLOAD_CONCURRENCY = 4  # How many PDFs to download at the same time.
 PAGE_SIZE = "60"  # Number of items per page we try to select.
-HEADLESS = True  # Run the browser without a visible window.
+HEADLESS = False  # Run the browser without a visible window.
 
 NEXT_SELECTOR = ".pagination-section.show li span.next"  # CSS selector of the Next button (from your traceback).
 PDF_IN_SOURCE = re.compile(
