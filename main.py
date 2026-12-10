@@ -99,7 +99,6 @@ class ScraperSettings:  # Every tunable value in one place.
         "downloaded_manifest.txt"
     )  # Small list of downloaded items.
     headless: bool = False  # False = visible browser window.
-    verbose: bool = False  # True = also log DEBUG messages.
     browser_timeout_ms: int = 60_000  # Default Playwright timeout.
     navigation_timeout_ms: int = 120_000  # Longer timeout for loading a listing page.
     entries_wait_seconds: int = 45  # How long to wait for the list to render.
@@ -132,7 +131,7 @@ class TargetContextFilter(
         return True  # Never drop a record.
 
 
-def configure_logging(verbose: bool) -> None:  # Set up console logging once at startup.
+def configure_logging() -> None:  # Set up console logging once at startup.
     handler = logging.StreamHandler()  # Log to the console only.
     handler.addFilter(
         TargetContextFilter()
@@ -143,11 +142,9 @@ def configure_logging(verbose: bool) -> None:  # Set up console logging once at 
         )
     )  # Line layout.
     logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO, handlers=[handler], force=True
+        level=logging.DEBUG, handlers=[handler], force=True
     )  # Install handler.
-    logging.getLogger("asyncio").setLevel(
-        logging.WARNING
-    )  # Silence asyncio's own chatter.
+    logger.debug("Logging configured at DEBUG level.")  # Confirm the level.
 
 
 def format_bytes(byte_count: int) -> str:  # Human-readable size, for example "1.5 MB".
@@ -255,6 +252,9 @@ class TargetStatistics:  # Running totals for one target.
     def record_results(
         self, results: list[DownloadResult]
     ) -> None:  # Add a batch to the totals.
+        logger.debug(
+            "Recording %d results for %s.", len(results), self.target_name
+        )  # Trace the tally.
         for result in results:  # Look at each outcome.
             if result.outcome is DownloadOutcome.DOWNLOADED:  # Newly stored.
                 self.downloaded += 1  # Count it.
@@ -265,6 +265,9 @@ class TargetStatistics:  # Running totals for one target.
                 self.failed += 1  # Count it.
 
     def finish(self) -> None:  # Freeze the duration.
+        logger.debug(
+            "Finishing statistics for %s.", self.target_name
+        )  # Trace the finish.
         self.finished_at = time.monotonic()  # Remember when we stopped.
 
     @property  # Computed on demand.
@@ -330,6 +333,9 @@ class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
         )  # In-memory copy keyed by stable id.
 
     def load(self) -> None:  # Read the file into memory.
+        logger.debug(
+            "Loading manifest from %s (exists=%s).", self.path, self.path.exists()
+        )  # Trace the load.
         skipped_lines = 0  # Lines that could not be used.
         if self.path.exists():  # A fresh checkout may have none.
             for line in self.path.read_text(
@@ -358,6 +364,9 @@ class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
         )  # Report.
 
     def contains(self, key: str) -> bool:  # Has this PDF been downloaded before?
+        logger.debug(
+            "Manifest lookup %s: %s", key, key in self.entries
+        )  # Trace the lookup.
         return key in self.entries  # Dictionary lookup.
 
     def add_many(
@@ -366,6 +375,9 @@ class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
         unseen_entries = [
             entry for entry in new_entries if entry.key not in self.entries
         ]  # Only new keys.
+        logger.debug(
+            "Manifest add: %d offered, %d new.", len(new_entries), len(unseen_entries)
+        )  # Trace the add.
         if not unseen_entries:  # Nothing new.
             return 0  # Nothing to write.
         file_has_content = (
@@ -388,9 +400,13 @@ class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
             for entry in unseen_entries:  # Write each new row.
                 self.entries[entry.key] = entry  # Remember it in memory.
                 manifest_file.write(entry.to_line() + "\n")  # One row per line.
+                logger.debug("Manifest line written: %s", entry.key)  # Trace each row.
         return len(unseen_entries)  # How many were added.
 
     def compact(self) -> None:  # Rewrite the file sorted, without risking data loss.
+        logger.debug(
+            "Compacting manifest with %d entries.", len(self.entries)
+        )  # Trace compaction.
         if not self.entries:  # Nothing to write.
             return  # Leave any existing file alone.
         sorted_entries = sorted(
@@ -411,6 +427,7 @@ class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
         )  # Confirm.
 
     def count_by_target(self) -> dict[str, int]:  # Entries per target.
+        logger.debug("Counting manifest entries by target.")  # Trace the count.
         counts: dict[str, int] = {}  # Target name to count.
         for entry in self.entries.values():  # Walk every entry.
             counts[entry.target or "unknown"] = (
@@ -432,8 +449,10 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
     def __init__(self, path: Path) -> None:  # Open or create the database.
         self.path = path  # Where the database lives.
         self.connection = sqlite3.connect(path)  # Open the connection.
+        logger.debug("Opened database %s.", path)  # Trace the open.
 
     def initialise(self) -> None:  # Create or upgrade the table.
+        logger.debug("Initialising database schema.")  # Trace the setup.
         self.connection.execute("""  -- Create the table if it is missing.
             CREATE TABLE IF NOT EXISTS pdfs (  -- One row per PDF.
                 url         TEXT PRIMARY KEY,  -- Stable key of the PDF.
@@ -451,6 +470,9 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
             column_row[1]
             for column_row in self.connection.execute("PRAGMA table_info(pdfs)")
         }  # Columns present.
+        logger.debug(
+            "Existing columns: %s", sorted(existing_columns)
+        )  # Trace the schema.
         for (
             column_name,
             column_type,
@@ -465,12 +487,16 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
         self.connection.commit()  # Save schema changes.
 
     def close(self) -> None:  # Release the file.
+        logger.debug("Closing database %s.", self.path)  # Trace the close.
         self.connection.close()  # Close the connection.
 
     def is_stored(self, key: str) -> bool:  # Is this PDF already saved?
         row = self.connection.execute(
             "SELECT status FROM pdfs WHERE url = ?", (key,)
         ).fetchone()  # Look it up.
+        logger.debug(
+            "Database lookup %s: %s", key, row[0] if row else "no row"
+        )  # Trace the lookup.
         return bool(row) and row[0] == "stored"  # True only if it succeeded before.
 
     def save_pdf(
@@ -493,6 +519,13 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
         error: str,
         content: bytes | None,
     ) -> None:  # Upsert one row.
+        logger.debug(
+            "Writing row: key=%s status=%s bytes=%d error=%r",
+            link.key,
+            status,
+            len(content or b""),
+            error,
+        )  # Trace the write.
         self.connection.execute(  # Reruns update existing rows.
             """  -- Insert or update.
             INSERT INTO pdfs (url, source_url, target, filename, title, status, error, content, updated_at)  -- Columns.
@@ -520,6 +553,7 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
             ),  # Values.
         )  # End of the upsert.
         self.connection.commit()  # Persist immediately.
+        logger.debug("Committed row %s.", link.key)  # Trace the commit.
 
     def stored_records(
         self,
@@ -528,6 +562,7 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
             "SELECT url, target, COALESCE(title, filename), COALESCE(LENGTH(content), 0), updated_at "  # Needed columns.
             "FROM pdfs WHERE status = 'stored'"  # Successful downloads only.
         ).fetchall()  # Fetch all rows.
+        logger.debug("Read %d stored records.", len(rows))  # Trace the read.
         return [
             (row[0], row[1], row[2], int(row[3]), row[4]) for row in rows
         ]  # Normalise types.
@@ -535,6 +570,7 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
     def summary_rows(
         self,
     ) -> list[tuple[str, str, int, int]]:  # Counts per target and status.
+        logger.debug("Querying database summary.")  # Trace the query.
         return self.connection.execute(  # Group the table.
             "SELECT target, status, COUNT(*), COALESCE(SUM(LENGTH(content)), 0) "  # What to report.
             "FROM pdfs GROUP BY target, status ORDER BY target, status"  # Grouping and order.
@@ -556,6 +592,9 @@ def seed_manifest_from_database(
         if not manifest.contains(build_stable_key(key))  # Skip known ones.
     ]  # End of the list.
     added_count = manifest.add_many(seeded_entries)  # Append in one write.
+    logger.debug(
+        "Seeding from database added %d entries.", added_count
+    )  # Trace the seeding.
     if added_count:  # Only log changes.
         logger.info(
             "Added %d PDFs from the database to the manifest.", added_count
@@ -590,6 +629,29 @@ async def log_page_state(
 
 
 def attach_diagnostics(page: Page) -> None:  # Log browser-side problems at DEBUG level.
+    logger.debug("Attaching browser event logging.")  # Trace the setup.
+    page.on(
+        "console",
+        lambda message: logger.debug(
+            "Browser console [%s]: %.300s", message.type, message.text
+        ),
+    )  # Page console.
+    page.on(
+        "request",
+        lambda request: logger.debug(
+            "Request: %s %s %.200s", request.method, request.resource_type, request.url
+        ),
+    )  # Outgoing.
+    page.on(
+        "response",
+        lambda response: logger.debug(
+            "Response: %s %.200s", response.status, response.url
+        ),
+    )  # Incoming.
+    page.on(
+        "framenavigated",
+        lambda frame: logger.debug("Frame navigated: %.200s", frame.url),
+    )  # Navigation.
     page.on(
         "pageerror",
         lambda page_error: logger.debug("Page script error: %s", page_error),
@@ -611,6 +673,9 @@ async def collect_pdf_links(
             anchors = await frame.eval_on_selector_all(
                 "a[href]", ANCHOR_JAVASCRIPT
             )  # Read hrefs and titles.
+            logger.debug(
+                "Frame %.200s has %d anchors.", frame.url, len(anchors)
+            )  # Per frame.
             for anchor in anchors:  # Each link.
                 href = (anchor.get("href") or "").strip()  # Raw href.
                 if not href:  # Empty value.
@@ -622,6 +687,9 @@ async def collect_pdf_links(
                 ):  # PDF by URL or by title.
                     link = PdfLink(url=url, title=title)  # Build the link.
                     discovered.setdefault(link.key, link)  # Keep the first per key.
+                    logger.debug(
+                        "PDF link: title=%r url=%.200s", link.title, link.url
+                    )  # Each PDF anchor.
             source = await frame.content()  # Raw HTML.
             for match in PDF_IN_SOURCE_PATTERN.findall(
                 html.unescape(source)
@@ -633,6 +701,11 @@ async def collect_pdf_links(
         except Exception:  # Frame unreadable.
             logger.debug("Skipping an unreadable frame.")  # Note it quietly.
             continue  # Next frame.
+    logger.debug(
+        "Collected %d unique PDF links from %d frames.",
+        len(discovered),
+        len(page.frames),
+    )  # Total.
     return list(discovered.values())  # Unique links.
 
 
@@ -643,6 +716,7 @@ async def wait_for_links(
     deadline = event_loop.time() + seconds  # When we give up.
     while event_loop.time() < deadline:  # Poll until then.
         links = await collect_pdf_links(page)  # Look now.
+        logger.debug("Waiting for links: %d found.", len(links))  # Trace the poll.
         if links:  # Found some.
             return links  # Done.
         await asyncio.sleep(1.5)  # Pause before checking again.
@@ -653,6 +727,7 @@ async def dismiss_cookie_banner(page: Page) -> None:  # Close a consent banner i
     for selector in COOKIE_BANNER_SELECTORS:  # Try each known button.
         try:  # A missing banner is normal.
             button = page.locator(selector).first  # First match.
+            logger.debug("Looking for cookie button %s.", selector)  # Trace the search.
             if await button.count() > 0:  # Button exists.
                 await button.click(timeout=3_000)  # Click it.
                 logger.info("Dismissed cookie banner via %s.", selector)  # Log it.
@@ -670,6 +745,7 @@ async def set_page_size(
         dropdown = page.locator("select").filter(
             has=page.locator(f"option[value='{settings.page_size}']")
         )  # Native dropdown.
+        logger.debug("Looking for the page-size dropdown.")  # Trace the search.
         if await dropdown.count() > 0:  # It exists.
             await dropdown.first.select_option(
                 settings.page_size, timeout=10_000
@@ -695,6 +771,7 @@ async def open_listing(
     context: BrowserContext, target: TargetConfig, settings: ScraperSettings
 ) -> tuple[Page, list[PdfLink]]:  # Open and wait.
     page = await context.new_page()  # New tab.
+    logger.debug("New tab created for %s.", target.name)  # Trace the tab.
     page.set_default_timeout(settings.browser_timeout_ms)  # Default timeout.
     attach_diagnostics(page)  # Log browser problems.
     for attempt in range(1, settings.empty_render_retries + 1):  # Retry empty renders.
@@ -773,6 +850,12 @@ async def next_button_is_available(
         ).lower()  # Accessibility flag.
     except PlaywrightTimeoutError:  # Page was busy.
         return False  # Treat as unavailable.
+    logger.debug(
+        "Next button: classes=%r parent=%r aria-disabled=%r",
+        own_classes,
+        parent_classes,
+        aria_disabled,
+    )  # State.
     return not (
         "disabled" in own_classes
         or "disabled" in parent_classes
@@ -796,11 +879,15 @@ async def go_to_next_page(
         )  # Report.
         return False  # Stop.
     previous_keys = [link.key for link in previous_links]  # Content before the click.
+    logger.debug(
+        "Page had %d links before clicking Next.", len(previous_keys)
+    )  # Before.
     for attempt in range(1, settings.page_change_attempts + 1):  # Try a few clicks.
         try:  # The click can time out.
             await page.locator(NEXT_BUTTON_SELECTOR).last.click(
                 timeout=15_000
             )  # Click Next.
+            logger.debug("Clicked Next (attempt %d).", attempt)  # Trace the click.
         except PlaywrightTimeoutError:  # Click failed.
             if not await next_button_is_available(page):  # Button disappeared.
                 logger.info(
@@ -818,6 +905,9 @@ async def go_to_next_page(
         while event_loop.time() < deadline:  # Poll.
             await asyncio.sleep(1)  # Once per second.
             current_links = await collect_pdf_links(page)  # Read links.
+            logger.debug(
+                "After Next: %d links on screen.", len(current_links)
+            )  # Trace the poll.
             if (
                 current_links and [link.key for link in current_links] != previous_keys
             ):  # Content changed.
@@ -848,9 +938,15 @@ async def scroll_to_bottom(page: Page) -> None:  # Scroll so the lazy loader fir
                 timeout=3_000
             )  # Handles inner scroll containers.
         await page.mouse.wheel(0, 3000)  # Real wheel movement for the loader.
-    except Exception:  # Page busy or navigating.
+        position = await page.evaluate(
+            "() => ({scrollY: window.scrollY, height: document.documentElement.scrollHeight, viewport: window.innerHeight})"
+        )  # Read position.
         logger.debug(
-            "Scroll attempt failed; will retry on the next poll."
+            "Scroll position: %s", position
+        )  # Shows whether the page moved or grew.
+    except Exception as error:  # Page busy or navigating.
+        logger.debug(
+            "Scroll attempt failed (%s); will retry on the next poll.", error
         )  # Try later.
 
 
@@ -884,6 +980,12 @@ async def scroll_for_more(
             current_card_count = await page.locator(
                 CARD_SELECTOR
             ).count()  # Recount cards.
+            logger.debug(
+                "Poll: cards=%d (previous %d), new PDF links=0, %.0fs left.",
+                current_card_count,
+                highest_card_count,
+                max(0, deadline - event_loop.time()),
+            )  # Poll state.
             if current_card_count > highest_card_count:  # More cards but no new PDFs.
                 break  # The list is still growing.
         if current_card_count > highest_card_count:  # Something loaded.
@@ -891,6 +993,9 @@ async def scroll_for_more(
             idle_rounds = 0  # Restart the count.
         else:  # Nothing loaded.
             idle_rounds += 1  # One more empty attempt.
+            logger.debug(
+                "No growth this round; idle rounds now %d.", idle_rounds
+            )  # Trace the count.
     return []  # Limit reached.
 
 
@@ -904,6 +1009,9 @@ class BatchProgress:  # Progress for one batch.
 
     def advance(self) -> int:  # Mark one finished.
         self.completed += 1  # Count it.
+        logger.debug(
+            "Batch progress %d/%d.", self.completed, self.total
+        )  # Trace progress.
         return self.completed  # New count.
 
 
@@ -922,6 +1030,9 @@ class PdfDownloader:  # Downloads PDFs and records results.
         self.semaphore = asyncio.Semaphore(
             settings.download_concurrency
         )  # Limit parallel downloads.
+        logger.debug(
+            "Downloader ready with concurrency %d.", settings.download_concurrency
+        )  # Trace setup.
 
     def is_known(self, link: PdfLink) -> bool:  # Already downloaded?
         return self.manifest.contains(link.key) or self.database.is_stored(
@@ -933,6 +1044,9 @@ class PdfDownloader:  # Downloads PDFs and records results.
         attempt = 0  # Attempts made.
         for attempt in range(1, self.settings.download_retries + 1):  # Try a few times.
             is_permanent_failure = False  # Whether retrying is pointless.
+            logger.debug(
+                "GET attempt %d for %s: %.200s", attempt, link.filename, link.url
+            )  # Request.
             try:  # Catch and retry problems.
                 response = await self.context.request.get(
                     link.url,
@@ -942,9 +1056,15 @@ class PdfDownloader:  # Downloads PDFs and records results.
                 is_permanent_failure = (
                     response.status in PERMANENT_FAILURE_STATUSES
                 )  # Gone for good?
+                logger.debug(
+                    "Download response: HTTP %d for %s.", response.status, link.filename
+                )  # Status.
                 if response.status != 200:  # Server error.
                     raise RuntimeError(f"HTTP {response.status}")  # Treat as failure.
                 body = await response.body()  # Read bytes.
+                logger.debug(
+                    "Received %d bytes for %s.", len(body), link.filename
+                )  # Size.
                 if not body.startswith(b"%PDF"):  # Real PDFs start with this.
                     raise RuntimeError("response is not a PDF")  # Likely an error page.
                 return body  # Success.
@@ -979,6 +1099,9 @@ class PdfDownloader:  # Downloads PDFs and records results.
             )  # Quiet.
             return DownloadResult(link, DownloadOutcome.SKIPPED)  # Nothing to do.
         async with self.semaphore:  # Limit parallel downloads.
+            logger.debug(
+                "Download slot acquired for %s.", link.filename
+            )  # Trace the slot.
             try:  # Record failures instead of raising.
                 content = await self.fetch_pdf_bytes(link)  # Download.
                 self.database.save_pdf(link, target_name, content)  # Store the bytes.
@@ -1024,6 +1147,9 @@ class PdfDownloader:  # Downloads PDFs and records results.
         self, links: list[PdfLink], target_name: str
     ) -> list[DownloadResult]:  # Many at once.
         progress = BatchProgress(total=len(links))  # Shared counter.
+        logger.debug(
+            "Starting batch of %d downloads for %s.", len(links), target_name
+        )  # Trace the batch.
         tasks = [
             self.download_link(link, target_name, progress) for link in links
         ]  # One per PDF.
@@ -1045,6 +1171,9 @@ def count_outcomes(
     failed = sum(
         1 for result in results if result.outcome is DownloadOutcome.FAILED
     )  # Failed.
+    logger.debug(
+        "Outcomes: downloaded=%d skipped=%d failed=%d.", downloaded, skipped, failed
+    )  # Tally.
     return downloaded, skipped, failed  # All three.
 
 
@@ -1059,6 +1188,7 @@ async def crawl_target(
     context = await browser.new_context(
         accept_downloads=True, no_viewport=True
     )  # Fresh session, real window size.
+    logger.debug("Browser context created for %s.", target.name)  # Trace the context.
     try:  # Always close the context.
         page, links = await open_listing(context, target, settings)  # First batch.
         downloader = PdfDownloader(
@@ -1075,6 +1205,12 @@ async def crawl_target(
                 link for link in links if link.key not in seen_keys
             ]  # Not handled yet.
             seen_keys.update(link.key for link in fresh_links)  # Remember them.
+            logger.debug(
+                "Batch %d: %d fresh links, %d seen in total.",
+                batch_number,
+                len(fresh_links),
+                len(seen_keys),
+            )  # Counts.
             statistics.batches = batch_number  # Update batch count.
             statistics.links_found = len(seen_keys)  # Update unique links.
             known_links = [
@@ -1165,6 +1301,7 @@ async def crawl_target(
     finally:  # On success or error.
         statistics.finish()  # Freeze duration.
         await context.close()  # Release the context.
+        logger.debug("Browser context closed for %s.", target.name)  # Trace the close.
 
 
 def log_run_summary(
@@ -1229,6 +1366,7 @@ async def run(
                     "--disable-blink-features=AutomationControlled",
                 ],
             )  # Launch.
+            logger.debug("Chromium %s launched.", browser.version)  # Trace the launch.
             try:  # Always close the browser.
                 for target in selected_targets:  # Each target in turn.
                     token = current_target_name.set(target.name)  # Tag log lines.
@@ -1245,10 +1383,12 @@ async def run(
                         current_target_name.reset(token)  # Back to "-".
             finally:  # Cleanup.
                 await browser.close()  # Close Chromium.
+                logger.debug("Browser closed.")  # Trace the close.
     finally:  # Runs even on Ctrl+C.
         manifest.compact()  # Rewrite the manifest.
         log_run_summary(all_statistics, database, manifest, run_started_at)  # Report.
         database.close()  # Close database.
+    logger.debug("Run finished with exit code %d.", exit_code)  # Result.
     return exit_code  # 0 = success.
 
 
@@ -1273,7 +1413,10 @@ def parse_arguments(
 def main(argument_list: list[str] | None = None) -> int:  # Entry point.
     arguments = parse_arguments(argument_list)  # Read arguments.
     settings = ScraperSettings()  # Default settings.
-    configure_logging(settings.verbose)  # Set up logging first.
+    configure_logging()  # Set up logging first.
+    logger.debug(
+        "Arguments: %s | settings: %s", arguments, settings
+    )  # Starting values.
     selected_targets = (
         list(TARGETS.values())
         if arguments.target is None
