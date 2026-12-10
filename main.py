@@ -1,29 +1,19 @@
-"""Hikvision resource-center PDF scraper (Playwright + SQLite).
-
-Usage:
-    python main.py                      # products first, then solutions
-    python main.py products             # only products (Next-button pagination)
-    python main.py solutions            # only solutions (infinite scroll)
-
-Every other tunable value (paths, timeouts, concurrency, headless, verbose) lives in
-the ScraperSettings class below.
-
-How it works
-    * products  : read every PDF link on a page, download it, click Next, repeat.
-    * solutions : read every PDF card on the page, download them, scroll to the
-                  bottom, wait for the next batch to load, repeat until nothing new.
-
-Storage
-    * ONE SQLite file (ScraperSettings.database_path) holds the PDFs as BLOBs. Too large for Git.
-    * ONE small text manifest (ScraperSettings.manifest_path) lists what was downloaded. Commit it
-      to Git: on a fresh checkout without the database the scraper still skips every
-      PDF it has seen before. Matching is by stable id (not by file hash, not by
-      expiring signed URL), so recompressing the PDFs elsewhere does not matter.
-    * No screenshots, HTML dumps, log files or PDF files are written.
-
-Manifest format (tab-separated, sorted, rewritten atomically at the end of each run)
-    key <TAB> target <TAB> size_bytes <TAB> downloaded_at_utc <TAB> title
-"""
+# Hikvision resource-center PDF scraper (Playwright + SQLite).
+#
+# Usage:
+#     python main.py              # products first, then solutions
+#     python main.py products     # only products (Next-button pagination)
+#     python main.py solutions    # only solutions (infinite scroll)
+#
+# How it works:
+#     products  : read every PDF link on a page, download it, click Next, repeat.
+#     solutions : download the PDFs on screen, scroll to the bottom, wait for more, repeat until
+#                 10 scroll attempts in a row bring no new data.
+#
+# Storage:
+#     One SQLite file holds the PDFs as BLOBs. One small text manifest (safe to commit to Git)
+#     lists what was downloaded, matched by stable id, so reruns skip known PDFs.
+#     No screenshots, HTML dumps, log files or PDF files are written.
 
 import argparse  # Command-line parsing.
 import asyncio  # Async runtime used by Playwright and for concurrent downloads.
@@ -39,7 +29,7 @@ import time  # Monotonic clock for durations.
 from dataclasses import dataclass, field  # Lightweight data containers.
 from datetime import datetime, timezone  # UTC timestamps.
 from enum import Enum  # Fixed set of download outcomes.
-from pathlib import Path  # Cleaner file and folder handling than raw strings.
+from pathlib import Path  # Cleaner file handling than raw strings.
 from urllib.parse import parse_qs, unquote, urljoin, urlparse  # URL parsing helpers.
 
 from playwright.async_api import (  # Import the Playwright pieces we need.
@@ -53,16 +43,16 @@ from playwright.async_api import (  # Import the Playwright pieces we need.
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
-BASE_URL = "https://www.hikvision.com/sa/support/download/resource-center/resource-center-list-page/"  # Listing page URL without the query string.
+BASE_URL = "https://www.hikvision.com/sa/support/download/resource-center/resource-center-list-page/"  # Listing page without the query string.
 MODE_PAGINATE = "paginate"  # Load more items by clicking a Next button.
-MODE_SCROLL = "scroll"  # Load more items by scrolling to the bottom (infinite scroll).
+MODE_SCROLL = "scroll"  # Load more items by scrolling to the bottom.
 NEXT_BUTTON_SELECTOR = (
     ".pagination-section.show li span.next"  # CSS selector of the Next button.
 )
 CARD_SELECTOR = (
     "a.marketing-item"  # CSS selector of one item card on the solutions page.
 )
-COOKIE_BANNER_SELECTORS = [  # Common "accept cookies" buttons that can cover the page or block clicks.
+COOKIE_BANNER_SELECTORS = [  # Common "accept cookies" buttons that can block clicks.
     "#onetrust-accept-btn-handler",  # OneTrust consent banner.
     "button:has-text('Accept All')",  # Generic "Accept All" button.
     "button:has-text('Accept')",  # Generic "Accept" button.
@@ -71,9 +61,9 @@ COOKIE_BANNER_SELECTORS = [  # Common "accept cookies" buttons that can cover th
 PERMANENT_FAILURE_STATUSES = (404, 410)  # HTTP statuses where retrying cannot help.
 PDF_IN_SOURCE_PATTERN = re.compile(
     r"""https?:(?:\\?/){2}[^\s"'<>\\]+?\.pdf(?:\?[^\s"'<>\\]*)?""", re.IGNORECASE
-)  # Finds .pdf URLs inside raw page source, including JSON-escaped ones.
-ANCHOR_JAVASCRIPT = """elements => elements.map(element => {  // For every <a>: its href and the best title we can find.
-    const moduleAttribute = element.getAttribute('data-at-module') || '';  // e.g. 'resource_center::solutions_Brochure/Leaflet::[Public] Name.pdf'
+)  # Finds .pdf URLs in raw page source.
+ANCHOR_JAVASCRIPT = """elements => elements.map(element => {  // For every link: its href and best title.
+    const moduleAttribute = element.getAttribute('data-at-module') || '';  // Tracking attribute that holds the name.
     const titleElement = element.querySelector('.item-title');  // Visible title element on the cards.
     const name = (titleElement ? titleElement.textContent : '') || (moduleAttribute.includes('::') ? moduleAttribute.split('::').pop() : moduleAttribute) || element.getAttribute('title') || '';  // Prefer the visible title.
     return {href: element.getAttribute('href'), name: name.trim()};  // Plain object returned to Python.
@@ -95,10 +85,10 @@ class TargetConfig:  # Describes one listing we can scrape.
 TARGETS = {  # All supported targets, by name.
     "products": TargetConfig(
         "products", f"{BASE_URL}?type=products", MODE_PAGINATE
-    ),  # Product documents, paginated.
+    ),  # Paginated listing.
     "solutions": TargetConfig(
         "solutions", f"{BASE_URL}?type=solutions", MODE_SCROLL
-    ),  # Solution documents, infinite scroll.
+    ),  # Infinite-scroll listing.
 }  # End of TARGETS.
 
 
@@ -107,34 +97,20 @@ class ScraperSettings:  # Every tunable value in one place.
     database_path: Path = Path("hikvision_v2.db")  # Main storage; too big for GitHub.
     manifest_path: Path = Path(
         "downloaded_manifest.txt"
-    )  # Small list of downloaded items; safe to commit.
+    )  # Small list of downloaded items.
     headless: bool = False  # False = visible browser window.
     verbose: bool = False  # True = also log DEBUG messages.
-    browser_timeout_ms: int = 60_000  # Default Playwright timeout in milliseconds.
-    navigation_timeout_ms: int = (
-        120_000  # Longer timeout for loading a listing page (the site can be slow after heavy use).
-    )
-    entries_wait_seconds: int = (
-        45  # How long to wait for the list to render after loading.
-    )
-    page_change_wait_seconds: int = (
-        20  # How long to wait for new content after clicking Next.
-    )
-    page_change_attempts: int = (
-        3  # How many times to click Next if the content does not change.
-    )
-    empty_render_retries: int = (
-        3  # How many times to reload a listing that renders empty.
-    )
-    download_concurrency: int = 4  # How many PDFs to download at the same time.
+    browser_timeout_ms: int = 60_000  # Default Playwright timeout.
+    navigation_timeout_ms: int = 120_000  # Longer timeout for loading a listing page.
+    entries_wait_seconds: int = 45  # How long to wait for the list to render.
+    page_change_wait_seconds: int = 20  # How long to wait for new content after Next.
+    page_change_attempts: int = 3  # Next clicks to try if the content does not change.
+    empty_render_retries: int = 3  # Reloads to try if a listing renders empty.
+    download_concurrency: int = 4  # PDFs downloaded at the same time.
     download_retries: int = 3  # Attempts per PDF before it is recorded as failed.
-    page_size: str = "60"  # Items per page to select (pagination mode only).
-    scroll_wait_seconds: int = (
-        30  # How long to wait after scrolling for the next batch.
-    )
-    scroll_idle_rounds: int = (
-        2  # Empty scroll-and-wait rounds before we decide the list has ended.
-    )
+    page_size: str = "60"  # Items per page (pagination mode only).
+    scroll_wait_seconds: int = 30  # Wait after each scroll for the next batch.
+    scroll_idle_rounds: int = 10  # Scrolls in a row with no new data before we stop.
 
 
 # --------------------------------------------------------------------------- #
@@ -143,36 +119,32 @@ class ScraperSettings:  # Every tunable value in one place.
 logger = logging.getLogger("hikvision")  # Logger used throughout this script.
 current_target_name: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_target_name", default="-"
-)  # Name of the target being processed, shown on every log line.
+)  # Target shown on every log line.
 
 
 class TargetContextFilter(
     logging.Filter
-):  # Adds the current target name to every log record.
+):  # Adds the current target name to log records.
     def filter(
         self, record: logging.LogRecord
     ) -> bool:  # Called by logging for each record.
-        record.target_name = (
-            current_target_name.get()
-        )  # Attach the target name for the formatter.
+        record.target_name = current_target_name.get()  # Attach the target name.
         return True  # Never drop a record.
 
 
 def configure_logging(verbose: bool) -> None:  # Set up console logging once at startup.
-    handler = (
-        logging.StreamHandler()
-    )  # Log to the console only; no log files are written.
+    handler = logging.StreamHandler()  # Log to the console only.
     handler.addFilter(
         TargetContextFilter()
-    )  # Make %(target_name)s available to the format.
-    handler.setFormatter(  # Define the line layout.
+    )  # Make target_name available to the format.
+    handler.setFormatter(
         logging.Formatter(
             "%(asctime)s | %(levelname)-7s | %(target_name)-9s | %(message)s"
-        )  # Time | level | target | message.
-    )  # End of setFormatter.
+        )
+    )  # Line layout.
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.INFO, handlers=[handler], force=True
-    )  # Install the handler and level.
+    )  # Install handler.
     logging.getLogger("asyncio").setLevel(
         logging.WARNING
     )  # Silence asyncio's own chatter.
@@ -184,51 +156,45 @@ def format_bytes(byte_count: int) -> str:  # Human-readable size, for example "1
         if size < 1024:  # Fits in this unit.
             return (
                 f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-            )  # Whole bytes, or one decimal place.
+            )  # Whole bytes or one decimal.
         size /= 1024  # Move to the next unit.
-    return f"{size:.1f} GB"  # Anything larger is reported in gigabytes.
+    return f"{size:.1f} GB"  # Anything larger is gigabytes.
 
 
-def format_duration(
-    seconds: float,
-) -> str:  # Human-readable duration, for example "1h 02m 03s".
+def format_duration(seconds: float) -> str:  # Human-readable duration.
     minutes, remaining_seconds = divmod(int(seconds), 60)  # Split off whole minutes.
     hours, minutes = divmod(minutes, 60)  # Split off whole hours.
     if hours:  # Long run.
         return f"{hours}h {minutes:02d}m {remaining_seconds:02d}s"  # Hours, minutes, seconds.
     if minutes:  # Medium run.
         return f"{minutes}m {remaining_seconds:02d}s"  # Minutes and seconds.
-    return f"{remaining_seconds}s"  # Short run: seconds only.
+    return f"{remaining_seconds}s"  # Seconds only.
 
 
 # --------------------------------------------------------------------------- #
 # Data model
 # --------------------------------------------------------------------------- #
-def looks_like_pdf(url: str) -> bool:  # Quick check that a URL path points to a PDF.
-    return (
-        urlparse(url).path.lower().endswith(".pdf")
-    )  # Ignore the query string, check the path extension.
+def looks_like_pdf(url: str) -> bool:  # Does the URL path point to a PDF?
+    return urlparse(url).path.lower().endswith(".pdf")  # Ignore the query string.
 
 
 def build_stable_key(
     url: str,
-) -> str:  # Identity of a PDF that does not change between runs.
-    """Content-hub links: contentId + id (the signature and expiresAt change on every load).
-    Other links: the lower-cased URL path (host, scheme and ?query are ignored)."""
+) -> str:  # Identity of a PDF that stays the same between runs.
     if not url.lower().startswith(
         "http"
-    ):  # Already a key (for example read back from the database).
+    ):  # Already a key (read back from the database).
         return url  # Use it as it is.
     parsed_url = urlparse(url)  # Split the URL into parts.
-    if (
-        "contenthub" in parsed_url.netloc.lower()
-    ):  # Hikvision content-hub presigned link (no .pdf in the URL).
-        parameters = parse_qs(parsed_url.query)  # Query parameters as {name: [values]}.
+    if "contenthub" in parsed_url.netloc.lower():  # Signed content-hub link.
+        parameters = parse_qs(parsed_url.query)  # Query parameters as lists.
         content_id = (parameters.get("contentId") or [""])[0]  # Stable content id.
         file_id = (parameters.get("id") or [""])[0]  # Stable file id.
         if content_id or file_id:  # At least one id is present.
-            return f"content:{content_id}:{file_id}"  # Same value on every run, whatever the signature is.
-    return parsed_url.path.lower()  # For example /sa/.../some_manual_20251105.pdf
+            return (
+                f"content:{content_id}:{file_id}"  # Unaffected by changing signatures.
+            )
+    return parsed_url.path.lower()  # Other links are identified by their path.
 
 
 @dataclass(frozen=True)  # Immutable and hashable.
@@ -238,35 +204,31 @@ class PdfLink:  # One downloadable PDF found on a page.
 
     @property  # Computed on demand.
     def key(self) -> str:  # Stable identity used for de-duplication.
-        return build_stable_key(self.url)  # Independent of signatures and expiry times.
+        return build_stable_key(self.url)  # Independent of signatures and expiry.
 
     @property  # Computed on demand.
-    def filename(
-        self,
-    ) -> (
-        str
-    ):  # Safe, readable, unique file name (used as the label inside the database).
+    def filename(self) -> str:  # Safe, readable, unique file name.
         title_without_extension = re.sub(
             r"\.pdf$", "", self.title, flags=re.IGNORECASE
-        )  # Drop a trailing .pdf from the title.
+        )  # Drop a trailing .pdf.
         source_name = (
             title_without_extension or Path(unquote(urlparse(self.url).path)).stem
-        )  # Prefer the page title, else the URL's file name.
+        )  # Title, else URL name.
         readable_stem = (
             re.sub(r"[^A-Za-z0-9._-]+", "_", source_name or "document")
             .strip("_")
             .lower()[:120]
             or "document"
-        )  # Sanitise, trim and cap the length.
+        )  # Sanitise and cap.
         digest = hashlib.sha1(self.key.encode("utf-8")).hexdigest()[
             :10
-        ]  # Short hash of the stable key for uniqueness.
+        ]  # Short hash for uniqueness.
         return f"{readable_stem}_{digest}.pdf"  # Final file name.
 
 
 class DownloadOutcome(Enum):  # What happened to one PDF.
     DOWNLOADED = "downloaded"  # Fetched and stored.
-    SKIPPED = "skipped"  # Already known; nothing to do.
+    SKIPPED = "skipped"  # Already known.
     FAILED = "failed"  # Could not be fetched or stored.
 
 
@@ -274,26 +236,26 @@ class DownloadOutcome(Enum):  # What happened to one PDF.
 class DownloadResult:  # Outcome of processing one PdfLink.
     link: PdfLink  # The link that was processed.
     outcome: DownloadOutcome  # What happened.
-    size_bytes: int = 0  # Size of the stored PDF (downloads only).
-    error: str = ""  # Reason for failure (failures only).
+    size_bytes: int = 0  # Size of the stored PDF.
+    error: str = ""  # Reason for failure.
 
 
 @dataclass  # Mutable: counters change during the crawl.
 class TargetStatistics:  # Running totals for one target.
     target_name: str  # Which target these numbers belong to.
-    batches: int = 0  # Pages (pagination) or scroll batches processed.
+    batches: int = 0  # Pages or scroll batches processed.
     links_found: int = 0  # Unique PDF links seen.
     downloaded: int = 0  # PDFs fetched and stored.
     skipped: int = 0  # PDFs already known.
     failed: int = 0  # PDFs that could not be fetched.
-    bytes_downloaded: int = 0  # Total size of the PDFs downloaded in this run.
+    bytes_downloaded: int = 0  # Total size downloaded in this run.
     started_at: float = field(default_factory=time.monotonic)  # When the crawl began.
-    finished_at: float | None = None  # When the crawl ended (None while running).
+    finished_at: float | None = None  # When the crawl ended.
 
     def record_results(
         self, results: list[DownloadResult]
-    ) -> None:  # Add a batch of results to the totals.
-        for result in results:  # Look at each PDF's outcome.
+    ) -> None:  # Add a batch to the totals.
+        for result in results:  # Look at each outcome.
             if result.outcome is DownloadOutcome.DOWNLOADED:  # Newly stored.
                 self.downloaded += 1  # Count it.
                 self.bytes_downloaded += result.size_bytes  # Add its size.
@@ -306,9 +268,7 @@ class TargetStatistics:  # Running totals for one target.
         self.finished_at = time.monotonic()  # Remember when we stopped.
 
     @property  # Computed on demand.
-    def duration_seconds(
-        self,
-    ) -> float:  # How long the crawl took (or has taken so far).
+    def duration_seconds(self) -> float:  # How long the crawl has taken.
         return (
             self.finished_at or time.monotonic()
         ) - self.started_at  # End minus start.
@@ -316,8 +276,8 @@ class TargetStatistics:  # Running totals for one target.
     def describe(self) -> str:  # One-line summary for the logs.
         return (  # Build the text.
             f"{self.target_name:<9} batches={self.batches} found={self.links_found} "  # Progress counters.
-            f"downloaded={self.downloaded} ({format_bytes(self.bytes_downloaded)}) "  # Downloads and their size.
-            f"skipped={self.skipped} failed={self.failed} time={format_duration(self.duration_seconds)}"  # Remaining counters and time.
+            f"downloaded={self.downloaded} ({format_bytes(self.bytes_downloaded)}) "  # Downloads and size.
+            f"skipped={self.skipped} failed={self.failed} time={format_duration(self.duration_seconds)}"  # The rest.
         )  # End of the text.
 
 
@@ -325,9 +285,7 @@ class TargetStatistics:  # Running totals for one target.
 # Manifest (small, committable record of what was downloaded)
 # --------------------------------------------------------------------------- #
 def clean_field(value: str) -> str:  # Make a value safe for a tab-separated line.
-    return " ".join(
-        value.split()
-    )  # Collapse tabs, newlines and repeated spaces into single spaces.
+    return " ".join(value.split())  # Collapse tabs, newlines and repeated spaces.
 
 
 @dataclass(frozen=True)  # Immutable manifest row.
@@ -335,10 +293,10 @@ class ManifestEntry:  # One downloaded PDF.
     key: str  # Stable id of the PDF.
     target: str = ""  # Which target it came from.
     size_bytes: int = 0  # Size of the stored PDF.
-    downloaded_at: str = ""  # UTC timestamp of the download.
+    downloaded_at: str = ""  # UTC download time.
     title: str = ""  # Title shown on the page.
 
-    def to_line(self) -> str:  # Serialise to one tab-separated line.
+    def to_line(self) -> str:  # Serialise to one line.
         values = [
             self.key,
             self.target,
@@ -346,16 +304,12 @@ class ManifestEntry:  # One downloaded PDF.
             self.downloaded_at,
             self.title,
         ]  # Columns in file order.
-        return "\t".join(
-            clean_field(value) for value in values
-        )  # Join the cleaned columns with tabs.
+        return "\t".join(clean_field(value) for value in values)  # Join with tabs.
 
     @classmethod  # Alternative constructor.
-    def from_line(
-        cls, line: str
-    ) -> "ManifestEntry":  # Parse one line (old key-only lines are accepted too).
+    def from_line(cls, line: str) -> "ManifestEntry":  # Parse one line.
         columns = line.rstrip("\r\n").split("\t")  # Split into columns.
-        columns += [""] * (5 - len(columns))  # Pad short (older-format) lines.
+        columns += [""] * (5 - len(columns))  # Pad short, older-format lines.
         size_text = columns[2].strip()  # Raw size column.
         return cls(  # Build the entry.
             key=columns[0].strip(),  # Stable id.
@@ -368,23 +322,23 @@ class ManifestEntry:  # One downloaded PDF.
         )  # End of the constructor call.
 
 
-class DownloadManifest:  # Append-as-you-go, compact-at-the-end record of downloaded PDFs.
-    def __init__(self, path: Path) -> None:  # Create an empty manifest bound to a file.
-        self.path = path  # Where the manifest lives on disk.
+class DownloadManifest:  # Record of downloaded PDFs, appended as we go.
+    def __init__(self, path: Path) -> None:  # Bind to a file.
+        self.path = path  # Where the manifest lives.
         self.entries: dict[str, ManifestEntry] = (
             {}
-        )  # In-memory copy, keyed by stable id.
+        )  # In-memory copy keyed by stable id.
 
-    def load(self) -> None:  # Read the file into memory (a missing file is fine).
+    def load(self) -> None:  # Read the file into memory.
         skipped_lines = 0  # Lines that could not be used.
-        if self.path.exists():  # First run on a fresh checkout has no manifest yet.
+        if self.path.exists():  # A fresh checkout may have none.
             for line in self.path.read_text(
                 encoding="utf-8"
             ).splitlines():  # One entry per line.
                 stripped_line = line.strip()  # Ignore surrounding whitespace.
                 if not stripped_line or stripped_line.startswith(
                     "#"
-                ):  # Blank line or comment.
+                ):  # Blank or comment.
                     continue  # Nothing to load.
                 entry = ManifestEntry.from_line(line)  # Parse the line.
                 if not entry.key:  # No usable key.
@@ -392,81 +346,72 @@ class DownloadManifest:  # Append-as-you-go, compact-at-the-end record of downlo
                     continue  # Move on.
                 self.entries.setdefault(
                     entry.key, entry
-                )  # Keep the first entry for each key.
+                )  # Keep the first entry per key.
+        ignored_note = (
+            f" ({skipped_lines} unusable lines ignored)" if skipped_lines else ""
+        )  # Optional warning text.
         logger.info(
             "Manifest loaded from %s: %d known PDFs%s.",
             self.path,
             len(self.entries),
-            f" ({skipped_lines} unusable lines ignored)" if skipped_lines else "",
-        )  # Report what we found.
+            ignored_note,
+        )  # Report.
 
     def contains(self, key: str) -> bool:  # Has this PDF been downloaded before?
         return key in self.entries  # Dictionary lookup.
 
     def add_many(
         self, new_entries: list[ManifestEntry]
-    ) -> int:  # Remember several PDFs, appending to the file once.
+    ) -> int:  # Append several entries at once.
         unseen_entries = [
             entry for entry in new_entries if entry.key not in self.entries
-        ]  # Only keys we do not know yet.
+        ]  # Only new keys.
         if not unseen_entries:  # Nothing new.
             return 0  # Nothing to write.
-        file_exists_with_content = (
+        file_has_content = (
             self.path.exists() and self.path.stat().st_size > 0
-        )  # Is there an existing, non-empty file?
-        needs_leading_newline = (
-            False  # Whether the last existing line lacks its newline.
-        )
-        if file_exists_with_content:  # Check the final byte of the file.
-            with self.path.open(
-                "rb"
-            ) as existing_file:  # Open in binary mode to inspect the last byte.
+        )  # Existing non-empty file?
+        needs_leading_newline = False  # Whether the last line lacks its newline.
+        if file_has_content:  # Check the final byte.
+            with self.path.open("rb") as existing_file:  # Open in binary mode.
                 existing_file.seek(-1, os.SEEK_END)  # Jump to the last byte.
                 needs_leading_newline = (
                     existing_file.read(1) != b"\n"
-                )  # True if the file does not end with a newline.
+                )  # True if no trailing newline.
         with self.path.open(
             "a", encoding="utf-8", newline="\n"
-        ) as manifest_file:  # Append so a crash never loses earlier lines.
-            if not file_exists_with_content:  # Brand-new file.
-                manifest_file.write(
-                    MANIFEST_HEADER
-                )  # Start with the explanatory header.
+        ) as manifest_file:  # Append so a crash loses nothing.
+            if not file_has_content:  # Brand-new file.
+                manifest_file.write(MANIFEST_HEADER)  # Write the header.
             elif needs_leading_newline:  # Protect the previous line.
                 manifest_file.write("\n")  # Finish it first.
             for entry in unseen_entries:  # Write each new row.
                 self.entries[entry.key] = entry  # Remember it in memory.
                 manifest_file.write(entry.to_line() + "\n")  # One row per line.
-        return len(unseen_entries)  # Tell the caller how many were added.
+        return len(unseen_entries)  # How many were added.
 
-    def compact(
-        self,
-    ) -> (
-        None
-    ):  # Rewrite the file sorted, header included, without losing data on a crash.
+    def compact(self) -> None:  # Rewrite the file sorted, without risking data loss.
         if not self.entries:  # Nothing to write.
             return  # Leave any existing file alone.
         sorted_entries = sorted(
             self.entries.values(), key=lambda entry: (entry.target, entry.key)
-        )  # Stable order keeps Git diffs small.
+        )  # Stable order.
         content = MANIFEST_HEADER + "".join(
             entry.to_line() + "\n" for entry in sorted_entries
-        )  # Header plus every row.
+        )  # Header plus rows.
         temporary_path = self.path.with_name(
             self.path.name + ".tmp"
-        )  # Sibling file used for the atomic swap.
+        )  # Sibling file for the swap.
         temporary_path.write_text(
             content, encoding="utf-8", newline="\n"
-        )  # Write the complete new file first.
-        os.replace(
-            temporary_path, self.path
-        )  # Atomically swap it in; the temporary file disappears.
+        )  # Write the new file first.
+        os.replace(temporary_path, self.path)  # Atomically swap it in.
         logger.info(
             "Manifest saved: %d PDFs in %s.", len(self.entries), self.path
         )  # Confirm.
 
-    def count_by_target(self) -> dict[str, int]:  # How many entries each target has.
-        counts: dict[str, int] = {}  # Target name -> count.
+    def count_by_target(self) -> dict[str, int]:  # Entries per target.
+        counts: dict[str, int] = {}  # Target name to count.
         for entry in self.entries.values():  # Walk every entry.
             counts[entry.target or "unknown"] = (
                 counts.get(entry.target or "unknown", 0) + 1
@@ -484,42 +429,40 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
         "content": "BLOB",
     }  # Columns added to older databases.
 
-    def __init__(self, path: Path) -> None:  # Open (or create) the database file.
+    def __init__(self, path: Path) -> None:  # Open or create the database.
         self.path = path  # Where the database lives.
-        self.connection = sqlite3.connect(path)  # Open the SQLite connection.
+        self.connection = sqlite3.connect(path)  # Open the connection.
 
-    def initialise(self) -> None:  # Create the table and upgrade older databases.
-        self.connection.execute("""
+    def initialise(self) -> None:  # Create or upgrade the table.
+        self.connection.execute("""  -- Create the table if it is missing.
             CREATE TABLE IF NOT EXISTS pdfs (  -- One row per PDF.
-                url           TEXT PRIMARY KEY,  -- Stable key of the PDF (see build_stable_key), unique.
-                source_url    TEXT,  -- Last URL used to fetch it (signed links expire).
-                target        TEXT NOT NULL,  -- 'products' or 'solutions'.
-                filename      TEXT NOT NULL,  -- Logical filename for this PDF (never written to disk).
-                title         TEXT,  -- Title shown on the page.
-                status        TEXT NOT NULL,  -- 'stored' or 'failed'.
-                error         TEXT,  -- Reason for the last failure, if any.
-                content       BLOB,  -- The PDF bytes themselves.
-                updated_at    TEXT NOT NULL  -- UTC timestamp of the last change.
-            )
-            """)  # Create the table if it is missing.  # End of CREATE TABLE.
+                url         TEXT PRIMARY KEY,  -- Stable key of the PDF.
+                source_url  TEXT,  -- Last URL used to fetch it.
+                target      TEXT NOT NULL,  -- 'products' or 'solutions'.
+                filename    TEXT NOT NULL,  -- Logical filename (never written to disk).
+                title       TEXT,  -- Title shown on the page.
+                status      TEXT NOT NULL,  -- 'stored' or 'failed'.
+                error       TEXT,  -- Reason for the last failure.
+                content     BLOB,  -- The PDF bytes.
+                updated_at  TEXT NOT NULL  -- UTC time of the last change.
+            )  -- End of the table.
+        """)  # Run the statement.
         existing_columns = {
             column_row[1]
             for column_row in self.connection.execute("PRAGMA table_info(pdfs)")
-        }  # Column names already present.
+        }  # Columns present.
         for (
             column_name,
             column_type,
-        ) in (
-            self.OPTIONAL_COLUMNS.items()
-        ):  # Check each column added in later versions.
+        ) in self.OPTIONAL_COLUMNS.items():  # Check later-version columns.
             if column_name not in existing_columns:  # An older database lacks it.
                 self.connection.execute(
                     f"ALTER TABLE pdfs ADD COLUMN {column_name} {column_type}"
-                )  # Add it so old databases keep working.
+                )  # Add it.
                 logger.info(
                     "Database upgraded: added column '%s'.", column_name
                 )  # Tell the user.
-        self.connection.commit()  # Save the schema changes.
+        self.connection.commit()  # Save schema changes.
 
     def close(self) -> None:  # Release the file.
         self.connection.close()  # Close the connection.
@@ -527,21 +470,17 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
     def is_stored(self, key: str) -> bool:  # Is this PDF already saved?
         row = self.connection.execute(
             "SELECT status FROM pdfs WHERE url = ?", (key,)
-        ).fetchone()  # Look the stable key up.
-        return (
-            bool(row) and row[0] == "stored"
-        )  # True only if a row exists and it succeeded.
+        ).fetchone()  # Look it up.
+        return bool(row) and row[0] == "stored"  # True only if it succeeded before.
 
     def save_pdf(
         self, link: PdfLink, target_name: str, content: bytes
-    ) -> None:  # Store a downloaded PDF.
-        self.write_row(
-            link, target_name, "stored", "", content
-        )  # Success row with the PDF bytes.
+    ) -> None:  # Store a PDF.
+        self.write_row(link, target_name, "stored", "", content)  # Success row.
 
     def save_failure(
         self, link: PdfLink, target_name: str, error: str
-    ) -> None:  # Record a failed download.
+    ) -> None:  # Record a failure.
         self.write_row(
             link, target_name, "failed", error[:300], None
         )  # Failure row without content.
@@ -553,21 +492,21 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
         status: str,
         error: str,
         content: bytes | None,
-    ) -> None:  # Insert or update one row.
-        self.connection.execute(  # Upsert so reruns update existing rows.
-            """
-            INSERT INTO pdfs (url, source_url, target, filename, title, status, error, content, updated_at)  -- New row.
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)  -- Values are bound safely below.
-            ON CONFLICT(url) DO UPDATE SET  -- If the key exists already, update it.
-                source_url = excluded.source_url,  -- Take the newest fetch URL.
-                target = excluded.target,  -- Take the target name.
-                filename = excluded.filename,  -- Take the filename.
-                title = excluded.title,  -- Take the title.
-                status = excluded.status,  -- Take the new status.
-                error = excluded.error,  -- Take the new error (or clear it).
-                content = excluded.content,  -- Take the new PDF bytes (NULL for failures).
-                updated_at = excluded.updated_at  -- Take the new timestamp.
-            """,
+    ) -> None:  # Upsert one row.
+        self.connection.execute(  # Reruns update existing rows.
+            """  -- Insert or update.
+            INSERT INTO pdfs (url, source_url, target, filename, title, status, error, content, updated_at)  -- Columns.
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)  -- Safely bound values.
+            ON CONFLICT(url) DO UPDATE SET  -- If the key exists, update it.
+                source_url = excluded.source_url,  -- Newest fetch URL.
+                target = excluded.target,  -- Target name.
+                filename = excluded.filename,  -- Filename.
+                title = excluded.title,  -- Title.
+                status = excluded.status,  -- New status.
+                error = excluded.error,  -- New error, or cleared.
+                content = excluded.content,  -- New PDF bytes.
+                updated_at = excluded.updated_at  -- New timestamp.
+            """,  # End of the SQL.
             (
                 link.key,
                 link.url,
@@ -578,26 +517,24 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
                 error,
                 content,
                 datetime.now(timezone.utc).isoformat(),
-            ),  # Bound values.
+            ),  # Values.
         )  # End of the upsert.
-        self.connection.commit()  # Persist immediately so a crash loses nothing.
+        self.connection.commit()  # Persist immediately.
 
     def stored_records(
         self,
-    ) -> list[
-        tuple[str, str, str, int, str]
-    ]:  # Everything stored, for seeding the manifest.
+    ) -> list[tuple[str, str, str, int, str]]:  # Everything stored.
         rows = self.connection.execute(  # Query stored PDFs.
-            "SELECT url, target, COALESCE(title, filename), COALESCE(LENGTH(content), 0), updated_at "  # Columns the manifest needs.
-            "FROM pdfs WHERE status = 'stored'"  # Only successful downloads.
+            "SELECT url, target, COALESCE(title, filename), COALESCE(LENGTH(content), 0), updated_at "  # Needed columns.
+            "FROM pdfs WHERE status = 'stored'"  # Successful downloads only.
         ).fetchall()  # Fetch all rows.
         return [
             (row[0], row[1], row[2], int(row[3]), row[4]) for row in rows
-        ]  # Normalise the types.
+        ]  # Normalise types.
 
     def summary_rows(
         self,
-    ) -> list[tuple[str, str, int, int]]:  # Counts and sizes per target and status.
+    ) -> list[tuple[str, str, int, int]]:  # Counts per target and status.
         return self.connection.execute(  # Group the table.
             "SELECT target, status, COUNT(*), COALESCE(SUM(LENGTH(content)), 0) "  # What to report.
             "FROM pdfs GROUP BY target, status ORDER BY target, status"  # Grouping and order.
@@ -606,20 +543,20 @@ class PdfDatabase:  # Thin wrapper around the SQLite file.
 
 def seed_manifest_from_database(
     database: PdfDatabase, manifest: DownloadManifest
-) -> None:  # Make sure an existing database's PDFs are in the manifest.
-    seeded_entries = [  # Build one manifest entry per stored PDF the manifest does not know yet.
+) -> None:  # Copy known PDFs into the manifest.
+    seeded_entries = [  # One entry per stored PDF the manifest lacks.
         ManifestEntry(
             key=build_stable_key(key),
             target=target_name or "",
             size_bytes=size_bytes,
             downloaded_at=updated_at or "",
             title=title or "",
-        )  # Convert the database row.
+        )  # Convert the row.
         for key, target_name, title, size_bytes, updated_at in database.stored_records()  # Every stored row.
-        if not manifest.contains(build_stable_key(key))  # Skip the ones already known.
+        if not manifest.contains(build_stable_key(key))  # Skip known ones.
     ]  # End of the list.
-    added_count = manifest.add_many(seeded_entries)  # Append them all in one write.
-    if added_count:  # Only log when something changed.
+    added_count = manifest.add_many(seeded_entries)  # Append in one write.
+    if added_count:  # Only log changes.
         logger.info(
             "Added %d PDFs from the database to the manifest.", added_count
         )  # Tell the user.
@@ -630,18 +567,14 @@ def seed_manifest_from_database(
 # --------------------------------------------------------------------------- #
 async def log_page_state(
     page: Page, label: str
-) -> None:  # Log diagnostics about a page; writes NO files.
+) -> None:  # Log page diagnostics; writes no files.
     try:  # Diagnostics must never crash the run.
-        title = await page.title()  # The tab's <title>.
+        title = await page.title()  # The tab title.
         visible_text = await page.evaluate(
             "() => (document.body ? document.body.innerText : '')"
-        )  # Visible text on the page.
-        visible_text = " ".join(
-            visible_text.split()
-        )  # Collapse whitespace so it logs on one line.
-        card_count = await page.locator(
-            CARD_SELECTOR
-        ).count()  # How many item cards exist.
+        )  # Visible text.
+        visible_text = " ".join(visible_text.split())  # Collapse whitespace.
+        card_count = await page.locator(CARD_SELECTOR).count()  # Number of cards.
         logger.warning(
             "[%s] url=%s | title=%r | frames=%d | cards=%d | visible text (%d chars): %.300s",
             label,
@@ -651,8 +584,8 @@ async def log_page_state(
             card_count,
             len(visible_text),
             visible_text,
-        )  # Log a short summary.
-    except Exception as error:  # Page may be closed or mid-navigation.
+        )  # Summary.
+    except Exception as error:  # Page may be closed or navigating.
         logger.warning("Could not read page state: %s", error)  # Just log it.
 
 
@@ -660,7 +593,7 @@ def attach_diagnostics(page: Page) -> None:  # Log browser-side problems at DEBU
     page.on(
         "pageerror",
         lambda page_error: logger.debug("Page script error: %s", page_error),
-    )  # JavaScript errors on the page.
+    )  # JavaScript errors.
     page.on(
         "requestfailed",
         lambda request: logger.debug(
@@ -671,503 +604,430 @@ def attach_diagnostics(page: Page) -> None:  # Log browser-side problems at DEBU
 
 async def collect_pdf_links(
     page: Page,
-) -> list[PdfLink]:  # Gather every PDF link visible in the page and its frames.
-    """PDF links from anchors and raw source of every frame, de-duplicated by stable key, in order."""
-    discovered: dict[str, PdfLink] = (
-        {}
-    )  # Stable key -> link; a dict keeps insertion order.
-    for frame in page.frames:  # Check the main page and any iframes.
-        try:  # Frames can detach mid-read, so guard each one.
+) -> list[PdfLink]:  # Every PDF link in the page and its frames.
+    discovered: dict[str, PdfLink] = {}  # Stable key to link, in discovery order.
+    for frame in page.frames:  # Main page and iframes.
+        try:  # Frames can detach mid-read.
             anchors = await frame.eval_on_selector_all(
                 "a[href]", ANCHOR_JAVASCRIPT
-            )  # Read every link's href and title.
-            for anchor in anchors:  # Walk through each link.
-                href = (anchor.get("href") or "").strip()  # Raw href attribute.
-                if not href:  # Skip empty values.
+            )  # Read hrefs and titles.
+            for anchor in anchors:  # Each link.
+                href = (anchor.get("href") or "").strip()  # Raw href.
+                if not href:  # Empty value.
                     continue  # Nothing to use.
-                url = urljoin(
-                    frame.url, href
-                )  # Turn relative links into absolute ones.
-                title = (
-                    anchor.get("name") or ""
-                ).strip()  # The title shown on the page.
+                url = urljoin(frame.url, href)  # Make it absolute.
+                title = (anchor.get("name") or "").strip()  # Title on the page.
                 if looks_like_pdf(url) or title.lower().endswith(
                     ".pdf"
-                ):  # PDF by URL path, or by title (content-hub links have no .pdf in the URL; .jpg cards are skipped).
+                ):  # PDF by URL or by title.
                     link = PdfLink(url=url, title=title)  # Build the link.
-                    discovered.setdefault(
-                        link.key, link
-                    )  # Keep the first link for each key.
-            source = await frame.content()  # Get the frame's raw HTML.
+                    discovered.setdefault(link.key, link)  # Keep the first per key.
+            source = await frame.content()  # Raw HTML.
             for match in PDF_IN_SOURCE_PATTERN.findall(
                 html.unescape(source)
-            ):  # Find PDF URLs hidden in scripts or JSON.
-                url = match.replace("\\/", "/")  # Un-escape JSON-style slashes.
-                if looks_like_pdf(url):  # Keep only PDF links.
-                    link = PdfLink(url=url)  # Build the link (no title known).
-                    discovered.setdefault(
-                        link.key, link
-                    )  # Keep the first link for each key.
-        except Exception:  # Frame detached or unreadable.
+            ):  # URLs hidden in scripts.
+                url = match.replace("\\/", "/")  # Un-escape slashes.
+                if looks_like_pdf(url):  # PDF links only.
+                    link = PdfLink(url=url)  # No title known.
+                    discovered.setdefault(link.key, link)  # Keep the first per key.
+        except Exception:  # Frame unreadable.
             logger.debug("Skipping an unreadable frame.")  # Note it quietly.
-            continue  # Move on to the next frame.
-    return list(discovered.values())  # Unique links in the order found.
+            continue  # Next frame.
+    return list(discovered.values())  # Unique links.
 
 
 async def wait_for_links(
     page: Page, seconds: float
-) -> list[PdfLink]:  # Wait until at least one PDF link shows up.
-    event_loop = asyncio.get_running_loop()  # Provides a monotonic clock.
-    deadline = event_loop.time() + seconds  # Absolute time when we give up.
-    while event_loop.time() < deadline:  # Keep polling until the deadline.
-        links = await collect_pdf_links(page)  # Look for PDF links right now.
-        if links:  # Found something.
+) -> list[PdfLink]:  # Wait for at least one PDF link.
+    event_loop = asyncio.get_running_loop()  # Monotonic clock.
+    deadline = event_loop.time() + seconds  # When we give up.
+    while event_loop.time() < deadline:  # Poll until then.
+        links = await collect_pdf_links(page)  # Look now.
+        if links:  # Found some.
             return links  # Done.
-        await asyncio.sleep(1.5)  # Wait a moment before checking again.
-    return []  # Timed out with nothing found.
+        await asyncio.sleep(1.5)  # Pause before checking again.
+    return []  # Timed out.
 
 
-async def dismiss_cookie_banner(
-    page: Page,
-) -> None:  # Close a cookie/consent banner if one is showing.
-    for selector in COOKIE_BANNER_SELECTORS:  # Try each known banner button.
-        try:  # A missing banner is normal, never an error.
-            button = page.locator(selector).first  # First matching element.
-            if await button.count() > 0:  # Only click if the button exists.
-                await button.click(timeout=3_000)  # Click it with a short timeout.
-                logger.info(
-                    "Dismissed cookie banner via %s.", selector
-                )  # Log which selector worked.
-                await asyncio.sleep(1)  # Let the banner animate away.
+async def dismiss_cookie_banner(page: Page) -> None:  # Close a consent banner if shown.
+    for selector in COOKIE_BANNER_SELECTORS:  # Try each known button.
+        try:  # A missing banner is normal.
+            button = page.locator(selector).first  # First match.
+            if await button.count() > 0:  # Button exists.
+                await button.click(timeout=3_000)  # Click it.
+                logger.info("Dismissed cookie banner via %s.", selector)  # Log it.
+                await asyncio.sleep(1)  # Let it animate away.
                 return  # One click is enough.
-        except Exception:  # Not clickable or already gone.
+        except Exception:  # Not clickable or gone.
             continue  # Try the next selector.
 
 
 async def set_page_size(
     page: Page, settings: ScraperSettings
-) -> None:  # Try to switch to a bigger page size.
-    """Best effort: failure to change the size is not fatal."""
-    logger.info(
-        "Changing page size to %s.", settings.page_size
-    )  # Log what we are attempting.
-    try:  # Any failure here is non-fatal.
+) -> None:  # Try a bigger page size.
+    logger.info("Changing page size to %s.", settings.page_size)  # Log the attempt.
+    try:  # Failure here is not fatal.
         dropdown = page.locator("select").filter(
             has=page.locator(f"option[value='{settings.page_size}']")
-        )  # Find a <select> that offers our size.
-        if await dropdown.count() > 0:  # A native dropdown exists.
+        )  # Native dropdown.
+        if await dropdown.count() > 0:  # It exists.
             await dropdown.first.select_option(
                 settings.page_size, timeout=10_000
-            )  # Choose the page size.
-            await asyncio.sleep(3)  # Give the list time to reload.
+            )  # Choose the size.
+            await asyncio.sleep(3)  # Let the list reload.
             return  # Done.
         trigger = page.locator(
             ".pagination-section.show .page-size, .page-size-select"
-        ).first  # Otherwise look for a custom dropdown trigger.
-        await trigger.click(timeout=10_000)  # Open the custom dropdown.
+        ).first  # Custom dropdown.
+        await trigger.click(timeout=10_000)  # Open it.
         await page.get_by_text(settings.page_size, exact=True).first.click(
             timeout=10_000
-        )  # Click the matching option.
-        await asyncio.sleep(3)  # Give the list time to reload.
-    except Exception as error:  # Dropdown missing, hidden or renamed.
+        )  # Pick the option.
+        await asyncio.sleep(3)  # Let the list reload.
+    except Exception as error:  # Dropdown missing or renamed.
         logger.warning(
             "Page-size control unavailable (%s); using the default size.",
             type(error).__name__,
-        )  # Carry on with the default size.
+        )  # Carry on.
 
 
 async def open_listing(
     context: BrowserContext, target: TargetConfig, settings: ScraperSettings
-) -> tuple[Page, list[PdfLink]]:  # Open a listing and wait for it to render.
-    """Open the listing and wait for it to render, retrying on an empty render."""
-    page = await context.new_page()  # Open a new tab.
-    page.set_default_timeout(
-        settings.browser_timeout_ms
-    )  # Apply the default timeout to this tab.
-    attach_diagnostics(page)  # Log browser-side problems at DEBUG level.
-    for attempt in range(
-        1, settings.empty_render_retries + 1
-    ):  # Retry if the list comes back empty.
+) -> tuple[Page, list[PdfLink]]:  # Open and wait.
+    page = await context.new_page()  # New tab.
+    page.set_default_timeout(settings.browser_timeout_ms)  # Default timeout.
+    attach_diagnostics(page)  # Log browser problems.
+    for attempt in range(1, settings.empty_render_retries + 1):  # Retry empty renders.
         logger.info(
             "Opening %s (attempt %d/%d).",
             target.url,
             attempt,
             settings.empty_render_retries,
-        )  # Log the attempt.
-        try:  # A slow page load must not abort the whole target.
+        )  # Log attempt.
+        try:  # A slow load must not abort the target.
             response = await page.goto(
                 target.url, wait_until="commit", timeout=settings.navigation_timeout_ms
-            )  # Return as soon as the server starts answering; scripts and ads can finish later.
-        except PlaywrightTimeoutError:  # The server did not answer in time.
+            )  # Load.
+        except PlaywrightTimeoutError:  # Server did not answer in time.
             logger.warning(
                 "Loading the listing timed out after %ds (attempt %d/%d).",
                 settings.navigation_timeout_ms // 1000,
                 attempt,
                 settings.empty_render_retries,
-            )  # Say what happened.
-            await asyncio.sleep(
-                10 * attempt
-            )  # Give the site a moment to recover, longer after each failure.
-            continue  # Try loading it again.
+            )  # Report.
+            await asyncio.sleep(10 * attempt)  # Back off.
+            continue  # Try again.
         logger.info(
             "HTTP status: %s.", response.status if response else "n/a"
-        )  # Log the HTTP status.
-        try:  # Best effort: let the document finish parsing so the list can render.
+        )  # Log status.
+        try:  # Let the document finish parsing.
             await page.wait_for_load_state(
                 "domcontentloaded", timeout=30_000
-            )  # Wait up to 30 seconds.
-        except (
-            PlaywrightTimeoutError
-        ):  # Still loading; the polling below copes with that.
+            )  # Up to 30 seconds.
+        except PlaywrightTimeoutError:  # Still loading.
             logger.debug(
                 "Page is still loading; continuing anyway."
-            )  # Note it quietly.
-        await dismiss_cookie_banner(
-            page
-        )  # Clear any consent overlay before reading the list.
+            )  # Polling copes with it.
+        await dismiss_cookie_banner(page)  # Clear overlays.
         links = await wait_for_links(
             page, settings.entries_wait_seconds
-        )  # Wait for PDF links to appear.
+        )  # Wait for PDF links.
         if links:  # The list rendered.
-            if (
-                target.mode == MODE_PAGINATE
-            ):  # Only the paginated listing has a page-size dropdown.
-                await set_page_size(page, settings)  # Try to show more items per page.
+            if target.mode == MODE_PAGINATE:  # Only products has a page-size control.
+                await set_page_size(page, settings)  # Show more per page.
                 links = (
                     await wait_for_links(page, 15) or links
-                )  # Re-read the list; fall back to the earlier result.
-            logger.info(
-                "Listing rendered with %d PDF links.", len(links)
-            )  # Report what we found.
-            return page, links  # Success: hand back the tab and its links.
+                )  # Re-read, with fallback.
+            logger.info("Listing rendered with %d PDF links.", len(links))  # Report.
+            return page, links  # Success.
         logger.warning(
             "No PDF links rendered (attempt %d/%d).",
             attempt,
             settings.empty_render_retries,
-        )  # Nothing rendered this time.
-        await log_page_state(
-            page, f"empty-listing-attempt-{attempt}"
-        )  # Log evidence for troubleshooting (no files).
-        await asyncio.sleep(5 * attempt)  # Back off a little longer after each failure.
-    raise RuntimeError(  # All retries failed: this is an error, not a clean finish.
-        f"'{target.name}' listing could not be loaded or rendered after {settings.empty_render_retries} attempts. "  # First half of the message.
-        "See the WARNING lines above for the page title and visible text."  # Point to the logged diagnostics.
+        )  # Empty.
+        await log_page_state(page, f"empty-listing-attempt-{attempt}")  # Log evidence.
+        await asyncio.sleep(5 * attempt)  # Back off.
+    raise RuntimeError(  # All retries failed.
+        f"'{target.name}' listing could not be loaded or rendered after {settings.empty_render_retries} attempts. "  # What failed.
+        "See the WARNING lines above for the page title and visible text."  # Where to look.
     )  # End of the raise.
 
 
 async def next_button_is_available(
     page: Page,
-) -> bool:  # Is there a usable Next button right now?
-    button = page.locator(NEXT_BUTTON_SELECTOR).last  # The last matching Next control.
-    try:  # Reads can time out if the page is changing.
+) -> bool:  # Is there a usable Next button?
+    button = page.locator(NEXT_BUTTON_SELECTOR).last  # Last matching control.
+    try:  # Reads can time out while the page changes.
         if (
             await button.count() == 0 or not await button.is_visible()
         ):  # Missing or hidden.
-            return False  # No usable button.
+            return False  # Not usable.
         own_classes = (
             await button.get_attribute("class") or ""
-        ).lower()  # CSS classes on the button itself.
+        ).lower()  # Button classes.
         parent_classes = (
             await button.locator("xpath=..").get_attribute("class") or ""
-        ).lower()  # CSS classes on its parent <li>.
+        ).lower()  # Parent classes.
         aria_disabled = (
             await button.get_attribute("aria-disabled") or ""
-        ).lower()  # Accessibility disabled flag.
-    except PlaywrightTimeoutError:  # The page was busy or changing.
-        return False  # Treat as not available.
+        ).lower()  # Accessibility flag.
+    except PlaywrightTimeoutError:  # Page was busy.
+        return False  # Treat as unavailable.
     return not (
         "disabled" in own_classes
         or "disabled" in parent_classes
         or aria_disabled == "true"
-    )  # Available unless marked disabled.
+    )  # Enabled?
 
 
 async def go_to_next_page(
     page: Page, previous_links: list[PdfLink], settings: ScraperSettings
-) -> bool:  # Click Next; False means there are no more pages.
-    """Click Next. Returns False when there are no further pages."""
-    try:  # Short wait for the control to exist.
+) -> bool:  # False = no more pages.
+    try:  # Short wait for the control.
         await page.locator(NEXT_BUTTON_SELECTOR).last.wait_for(
             state="attached", timeout=5_000
-        )  # Only wait 5 seconds, not 60.
-    except PlaywrightTimeoutError:  # Control never appeared.
-        logger.info(
-            "Next control not present; this is the last page."
-        )  # That means we are on the last page.
-        return False  # Stop paginating.
-    if not await next_button_is_available(page):  # Present but hidden or disabled.
+        )  # 5 seconds.
+    except PlaywrightTimeoutError:  # Never appeared.
+        logger.info("Next control not present; this is the last page.")  # Report.
+        return False  # Stop.
+    if not await next_button_is_available(page):  # Hidden or disabled.
         logger.info(
             "Next control is hidden or disabled; this is the last page."
-        )  # Also means the last page.
-        return False  # Stop paginating.
-    previous_keys = [
-        link.key for link in previous_links
-    ]  # What the page showed before the click.
-    for attempt in range(
-        1, settings.page_change_attempts + 1
-    ):  # Try clicking a few times.
-        try:  # The click itself can time out.
+        )  # Report.
+        return False  # Stop.
+    previous_keys = [link.key for link in previous_links]  # Content before the click.
+    for attempt in range(1, settings.page_change_attempts + 1):  # Try a few clicks.
+        try:  # The click can time out.
             await page.locator(NEXT_BUTTON_SELECTOR).last.click(
                 timeout=15_000
-            )  # Click Next with a short timeout.
+            )  # Click Next.
         except PlaywrightTimeoutError:  # Click failed.
-            if not await next_button_is_available(
-                page
-            ):  # Did the button disappear meanwhile?
+            if not await next_button_is_available(page):  # Button disappeared.
                 logger.info(
                     "Next control vanished during click; this is the last page."
-                )  # Then we were on the last page.
-                return False  # Stop paginating.
+                )  # Report.
+                return False  # Stop.
             logger.warning(
                 "Next click timed out (attempt %d/%d).",
                 attempt,
                 settings.page_change_attempts,
-            )  # Button is there but unclickable.
+            )  # Report.
             continue  # Try again.
-        event_loop = asyncio.get_running_loop()  # Provides a monotonic clock.
-        deadline = (
-            event_loop.time() + settings.page_change_wait_seconds
-        )  # How long to wait for new content.
-        while event_loop.time() < deadline:  # Poll until time is up.
-            await asyncio.sleep(1)  # Check once per second.
-            current_links = await collect_pdf_links(
-                page
-            )  # Read the PDF links now on the page.
+        event_loop = asyncio.get_running_loop()  # Monotonic clock.
+        deadline = event_loop.time() + settings.page_change_wait_seconds  # Wait limit.
+        while event_loop.time() < deadline:  # Poll.
+            await asyncio.sleep(1)  # Once per second.
+            current_links = await collect_pdf_links(page)  # Read links.
             if (
                 current_links and [link.key for link in current_links] != previous_keys
-            ):  # Content changed, so the click worked.
-                return True  # Report that we moved to a new page.
+            ):  # Content changed.
+                return True  # Moved to a new page.
         logger.warning(
             "Page content did not change (attempt %d/%d).",
             attempt,
             settings.page_change_attempts,
-        )  # Click had no visible effect.
+        )  # No effect.
     logger.warning(
         "Content never changed after %d clicks; treating this as the last page.",
         settings.page_change_attempts,
-    )  # Give up after all attempts.
-    return False  # Stop paginating.
+    )  # Give up.
+    return False  # Stop.
 
 
-async def scroll_to_bottom(page: Page) -> None:  # Scroll so a lazy loader fires.
-    try:  # Scrolling can fail if the page is mid-update.
+async def scroll_to_bottom(page: Page) -> None:  # Scroll so the lazy loader fires.
+    try:  # Scrolling can fail mid-update.
+        await page.mouse.move(500, 400)  # Put the pointer over the page.
+        await page.mouse.wheel(0, -1500)  # Scroll up a little first.
+        await asyncio.sleep(0.5)  # Let the page register it.
         await page.evaluate(
             "() => window.scrollTo(0, document.documentElement.scrollHeight)"
-        )  # Scroll the page to the very bottom.
-        await page.keyboard.press(
-            "End"
-        )  # Also press End, which some lazy loaders listen for.
-        last_card = page.locator(
-            CARD_SELECTOR
-        ).last  # The last card currently on the page.
+        )  # Jump to the bottom.
+        last_card = page.locator(CARD_SELECTOR).last  # Last card on the page.
         if await last_card.count() > 0:  # Cards exist.
             await last_card.scroll_into_view_if_needed(
                 timeout=3_000
-            )  # Scroll it into view: works even if an inner container scrolls.
+            )  # Handles inner scroll containers.
+        await page.mouse.wheel(0, 3000)  # Real wheel movement for the loader.
     except Exception:  # Page busy or navigating.
         logger.debug(
             "Scroll attempt failed; will retry on the next poll."
-        )  # Ignore and try again later.
+        )  # Try later.
 
 
 async def scroll_for_more(
     page: Page, seen_keys: set[str], settings: ScraperSettings
-) -> list[PdfLink]:  # Scroll to the bottom and wait for a new batch (infinite scroll).
-    """Scroll to the bottom, wait up to scroll_wait_seconds for new PDF links.
-    Returns only links not in `seen_keys`; an empty list means the end of the list."""
-    event_loop = asyncio.get_running_loop()  # Provides a monotonic clock.
-    for round_number in range(
-        1, settings.scroll_idle_rounds + 1
-    ):  # Give the site more than one chance before giving up.
+) -> list[PdfLink]:  # Empty list = finished.
+    event_loop = asyncio.get_running_loop()  # Monotonic clock.
+    idle_rounds = 0  # Scrolls in a row with nothing new.
+    highest_card_count = await page.locator(
+        CARD_SELECTOR
+    ).count()  # Cards loaded so far.
+    while idle_rounds < settings.scroll_idle_rounds:  # Continue until the limit.
         logger.info(
-            "Scrolling to the bottom; waiting up to %ds for new items (round %d/%d).",
-            settings.scroll_wait_seconds,
-            round_number,
+            "Scrolling to the bottom (attempt %d/%d without new data).",
+            idle_rounds + 1,
             settings.scroll_idle_rounds,
-        )  # Log what we are doing.
-        deadline = (
-            event_loop.time() + settings.scroll_wait_seconds
-        )  # When this round's wait ends.
-        while event_loop.time() < deadline:  # Keep checking until the wait is over.
-            await scroll_to_bottom(page)  # Trigger the lazy loader.
-            await asyncio.sleep(3)  # Let the site react before looking again.
-            current_links = await collect_pdf_links(
-                page
-            )  # Read every PDF link now on the page.
+        )  # Progress.
+        deadline = event_loop.time() + settings.scroll_wait_seconds  # End of this wait.
+        current_card_count = highest_card_count  # Updated while polling.
+        while event_loop.time() < deadline:  # Poll until the wait ends.
+            await scroll_to_bottom(page)  # Trigger the loader.
+            await asyncio.sleep(3)  # Give the site time.
             new_links = [
-                link for link in current_links if link.key not in seen_keys
-            ]  # Keep only items we have not handled yet.
-            if new_links:  # A new batch has loaded.
-                logger.info(
-                    "Scrolling loaded %d new items.", len(new_links)
-                )  # Report it.
-                return new_links  # Hand it back for downloading.
-        logger.info(
-            "No new items after %ds.", settings.scroll_wait_seconds
-        )  # This round found nothing.
-    return []  # Nothing new after every round: the list is finished.
+                link
+                for link in await collect_pdf_links(page)
+                if link.key not in seen_keys
+            ]  # Unhandled PDFs.
+            if new_links:  # A new batch loaded.
+                logger.info("Scrolling loaded %d new items.", len(new_links))  # Report.
+                return new_links  # Hand back for downloading.
+            current_card_count = await page.locator(
+                CARD_SELECTOR
+            ).count()  # Recount cards.
+            if current_card_count > highest_card_count:  # More cards but no new PDFs.
+                break  # The list is still growing.
+        if current_card_count > highest_card_count:  # Something loaded.
+            highest_card_count = current_card_count  # Remember the total.
+            idle_rounds = 0  # Restart the count.
+        else:  # Nothing loaded.
+            idle_rounds += 1  # One more empty attempt.
+    return []  # Limit reached.
 
 
 # --------------------------------------------------------------------------- #
 # Downloading
 # --------------------------------------------------------------------------- #
-@dataclass  # Mutable: the counter changes as downloads finish.
-class BatchProgress:  # Shared progress counter for one batch.
-    total: int  # How many links are in the batch.
-    completed: int = 0  # How many have finished so far.
+@dataclass  # Mutable counter.
+class BatchProgress:  # Progress for one batch.
+    total: int  # Links in the batch.
+    completed: int = 0  # Links finished.
 
-    def advance(self) -> int:  # Mark one link as finished.
+    def advance(self) -> int:  # Mark one finished.
         self.completed += 1  # Count it.
-        return self.completed  # Return the new count for the log line.
+        return self.completed  # New count.
 
 
-class PdfDownloader:  # Downloads PDFs and records the results.
+class PdfDownloader:  # Downloads PDFs and records results.
     def __init__(
         self,
         context: BrowserContext,
         database: PdfDatabase,
         manifest: DownloadManifest,
         settings: ScraperSettings,
-    ) -> None:  # Wire up the collaborators.
-        self.context = context  # Browser session (its cookies are used for requests).
-        self.database = database  # Where PDF contents are stored.
-        self.manifest = manifest  # Where downloaded ids are remembered.
+    ) -> None:  # Set up.
+        self.context = context  # Browser session and cookies.
+        self.database = database  # PDF storage.
+        self.manifest = manifest  # Downloaded ids.
         self.settings = settings  # Retry and concurrency settings.
         self.semaphore = asyncio.Semaphore(
             settings.download_concurrency
-        )  # Cap on simultaneous downloads.
+        )  # Limit parallel downloads.
 
-    def is_known(self, link: PdfLink) -> bool:  # Have we already downloaded this PDF?
+    def is_known(self, link: PdfLink) -> bool:  # Already downloaded?
         return self.manifest.contains(link.key) or self.database.is_stored(
             link.key
-        )  # Known from an earlier run (manifest) or already stored (database).
+        )  # Manifest or database.
 
-    async def fetch_pdf_bytes(
-        self, link: PdfLink
-    ) -> bytes:  # Download one PDF's bytes with retries.
-        last_error = "unknown error"  # Message used if every attempt fails.
-        attempt = 0  # Number of attempts made so far.
-        for attempt in range(
-            1, self.settings.download_retries + 1
-        ):  # Try a few times before giving up.
-            is_permanent_failure = (
-                False  # Whether retrying is pointless (the file is gone).
-            )
-            try:  # Any problem is caught and retried.
+    async def fetch_pdf_bytes(self, link: PdfLink) -> bytes:  # Download with retries.
+        last_error = "unknown error"  # Fallback message.
+        attempt = 0  # Attempts made.
+        for attempt in range(1, self.settings.download_retries + 1):  # Try a few times.
+            is_permanent_failure = False  # Whether retrying is pointless.
+            try:  # Catch and retry problems.
                 response = await self.context.request.get(
                     link.url,
                     timeout=self.settings.browser_timeout_ms,
                     headers={"Referer": BASE_URL},
-                )  # Fetch (following redirects) using the browser's cookies.
+                )  # Fetch.
                 is_permanent_failure = (
                     response.status in PERMANENT_FAILURE_STATUSES
-                )  # "Not found" or "gone" will not fix itself.
-                if response.status != 200:  # Server returned an error.
-                    raise RuntimeError(
-                        f"HTTP {response.status}"
-                    )  # Treat it as a failure.
-                body = await response.body()  # Read the response bytes.
-                if not body.startswith(b"%PDF"):  # Real PDFs start with this marker.
-                    raise RuntimeError(
-                        "response is not a PDF"
-                    )  # Probably an HTML error page.
+                )  # Gone for good?
+                if response.status != 200:  # Server error.
+                    raise RuntimeError(f"HTTP {response.status}")  # Treat as failure.
+                body = await response.body()  # Read bytes.
+                if not body.startswith(b"%PDF"):  # Real PDFs start with this.
+                    raise RuntimeError("response is not a PDF")  # Likely an error page.
                 return body  # Success.
-            except Exception as error:  # Network error, bad status or bad content.
-                last_error = (
-                    str(error) or type(error).__name__
-                )  # Remember why it failed.
+            except Exception as error:  # Network, status or content problem.
+                last_error = str(error) or type(error).__name__  # Remember why.
                 logger.debug(
                     "Attempt %d/%d failed for %s: %s",
                     attempt,
                     self.settings.download_retries,
                     link.filename,
                     last_error,
-                )  # Quiet detail for troubleshooting.
+                )  # Detail.
                 if (
                     is_permanent_failure or attempt == self.settings.download_retries
                 ):  # No point continuing.
                     break  # Stop retrying.
-                await asyncio.sleep(
-                    2 * attempt
-                )  # Back off a little longer after each failure.
+                await asyncio.sleep(2 * attempt)  # Back off.
         plural_suffix = "" if attempt == 1 else "s"  # "attempt" or "attempts".
         raise RuntimeError(
             f"{last_error} (after {attempt} attempt{plural_suffix})"
-        )  # Report the final failure.
+        )  # Final failure.
 
     async def download_link(
         self, link: PdfLink, target_name: str, progress: BatchProgress
-    ) -> DownloadResult:  # Process one PDF: skip, download or fail.
-        if self.is_known(
-            link
-        ):  # Safety net: the crawl already filters these out before downloading.
+    ) -> DownloadResult:  # Skip, download or fail.
+        if self.is_known(link):  # Safety net.
             logger.debug(
                 "[%d/%d] Already stored, skipping: %s",
                 progress.advance(),
                 progress.total,
                 link.filename,
-            )  # Quiet: thousands of these would drown the log.
+            )  # Quiet.
             return DownloadResult(link, DownloadOutcome.SKIPPED)  # Nothing to do.
-        async with self.semaphore:  # Limit how many downloads run at once.
-            try:  # Any failure is recorded, not raised.
-                content = await self.fetch_pdf_bytes(
-                    link
-                )  # Download with retries and validation.
-                self.database.save_pdf(
-                    link, target_name, content
-                )  # Save the PDF bytes straight into the database.
+        async with self.semaphore:  # Limit parallel downloads.
+            try:  # Record failures instead of raising.
+                content = await self.fetch_pdf_bytes(link)  # Download.
+                self.database.save_pdf(link, target_name, content)  # Store the bytes.
+                downloaded_at = datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )  # UTC timestamp.
                 self.manifest.add_many(
                     [
-                        ManifestEntry(  # Remember the id so future runs skip it, even without the database.
-                            key=link.key,  # Stable id.
-                            target=target_name,  # Which target it came from.
-                            size_bytes=len(content),  # Size of the PDF.
-                            downloaded_at=datetime.now(timezone.utc).strftime(
-                                "%Y-%m-%dT%H:%M:%SZ"
-                            ),  # UTC timestamp.
-                            title=link.title
-                            or link.filename,  # Best human-readable name.
+                        ManifestEntry(
+                            link.key,
+                            target_name,
+                            len(content),
+                            downloaded_at,
+                            link.title or link.filename,
                         )
                     ]
-                )  # End of the manifest call.
-            except (
-                Exception
-            ) as error:  # Network error, bad status, bad content, database error...
+                )  # Remember it.
+            except Exception as error:  # Any download or storage problem.
                 message = str(error) or type(error).__name__  # Readable reason.
-                self.database.save_failure(
-                    link, target_name, message
-                )  # Store the failure so it is visible in the database.
+                self.database.save_failure(link, target_name, message)  # Record it.
                 logger.warning(
                     "[%d/%d] FAILED %s: %s",
                     progress.advance(),
                     progress.total,
                     link.title or link.filename,
                     message,
-                )  # Make failures stand out.
+                )  # Warn.
                 return DownloadResult(
                     link, DownloadOutcome.FAILED, error=message
-                )  # Report the failure.
+                )  # Report failure.
             logger.info(
                 "[%d/%d] Downloaded %8s  %s",
                 progress.advance(),
                 progress.total,
                 format_bytes(len(content)),
                 link.filename,
-            )  # One line per new PDF.
+            )  # Per PDF.
             return DownloadResult(
                 link, DownloadOutcome.DOWNLOADED, size_bytes=len(content)
-            )  # Report the success.
+            )  # Report success.
 
     async def download_batch(
         self, links: list[PdfLink], target_name: str
-    ) -> list[DownloadResult]:  # Process many PDFs concurrently.
-        progress = BatchProgress(total=len(links))  # Shared counter for the log lines.
+    ) -> list[DownloadResult]:  # Many at once.
+        progress = BatchProgress(total=len(links))  # Shared counter.
         tasks = [
             self.download_link(link, target_name, progress) for link in links
-        ]  # One coroutine per PDF.
-        return list(
-            await asyncio.gather(*tasks)
-        )  # Run them all and collect the results in order.
+        ]  # One per PDF.
+        return list(await asyncio.gather(*tasks))  # Run all and collect.
 
 
 # --------------------------------------------------------------------------- #
@@ -1175,7 +1035,7 @@ class PdfDownloader:  # Downloads PDFs and records the results.
 # --------------------------------------------------------------------------- #
 def count_outcomes(
     results: list[DownloadResult],
-) -> tuple[int, int, int]:  # Tally a batch as (downloaded, skipped, failed).
+) -> tuple[int, int, int]:  # Tally a batch.
     downloaded = sum(
         1 for result in results if result.outcome is DownloadOutcome.DOWNLOADED
     )  # Newly stored.
@@ -1184,8 +1044,8 @@ def count_outcomes(
     )  # Already known.
     failed = sum(
         1 for result in results if result.outcome is DownloadOutcome.FAILED
-    )  # Could not be fetched.
-    return downloaded, skipped, failed  # Return all three.
+    )  # Failed.
+    return downloaded, skipped, failed  # All three.
 
 
 async def crawl_target(
@@ -1194,46 +1054,35 @@ async def crawl_target(
     manifest: DownloadManifest,
     settings: ScraperSettings,
     target: TargetConfig,
-) -> TargetStatistics:  # Crawl every page or batch of one target.
-    statistics = TargetStatistics(
-        target_name=target.name
-    )  # Running totals for this target.
+) -> TargetStatistics:  # One target.
+    statistics = TargetStatistics(target_name=target.name)  # Running totals.
     context = await browser.new_context(
         accept_downloads=True, no_viewport=True
-    )  # Fresh isolated session that uses the real window size.
-    try:  # Make sure the context is always closed.
-        page, links = await open_listing(
-            context, target, settings
-        )  # Open the listing and read the first batch.
+    )  # Fresh session, real window size.
+    try:  # Always close the context.
+        page, links = await open_listing(context, target, settings)  # First batch.
         downloader = PdfDownloader(
             context, database, manifest, settings
-        )  # Download helper bound to this session.
-        seen_keys: set[str] = set()  # Stable ids already handled in this run.
+        )  # Download helper.
+        seen_keys: set[str] = set()  # Ids handled in this run.
         batch_label = (
             "page" if target.mode == MODE_PAGINATE else "batch"
-        )  # Word used in the log.
-        batch_number = 1  # We start on page/batch 1.
-        while True:  # Loop until the listing ends.
-            batch_started_at = time.monotonic()  # For the batch duration.
+        )  # Log wording.
+        batch_number = 1  # First batch.
+        while True:  # Until the listing ends.
+            batch_started_at = time.monotonic()  # Batch timer.
             fresh_links = [
                 link for link in links if link.key not in seen_keys
-            ]  # Drop items already handled on earlier pages or batches.
-            seen_keys.update(
-                link.key for link in fresh_links
-            )  # Remember the new ones by their stable id.
-            statistics.batches = batch_number  # Update the counter.
-            statistics.links_found = len(seen_keys)  # Update the unique-link counter.
-            known_links: list[PdfLink] = (
-                []
-            )  # PDFs we already downloaded in an earlier run.
-            new_links: list[PdfLink] = []  # PDFs that still need downloading.
-            for link in fresh_links:  # Sort each link into one of the two groups.
-                if downloader.is_known(
-                    link
-                ):  # Already in the manifest or the database.
-                    known_links.append(link)  # Skip it: no request is made.
-                else:  # Not seen before.
-                    new_links.append(link)  # Download it.
+            ]  # Not handled yet.
+            seen_keys.update(link.key for link in fresh_links)  # Remember them.
+            statistics.batches = batch_number  # Update batch count.
+            statistics.links_found = len(seen_keys)  # Update unique links.
+            known_links = [
+                link for link in fresh_links if downloader.is_known(link)
+            ]  # Downloaded earlier.
+            new_links = [
+                link for link in fresh_links if not downloader.is_known(link)
+            ]  # Still needed.
             logger.info(
                 "========== %s %d: %d links on screen, %d to download, %d already downloaded (skipped) ==========",
                 batch_label,
@@ -1241,28 +1090,26 @@ async def crawl_target(
                 len(links),
                 len(new_links),
                 len(known_links),
-            )  # Banner for this page or batch.
-            if not links:  # A page with no PDFs at all is suspicious.
-                logger.warning(
-                    "This %s contained no PDF links.", batch_label
-                )  # Make it visible.
+            )  # Banner.
+            if not links:  # Suspicious empty page.
+                logger.warning("This %s contained no PDF links.", batch_label)  # Warn.
             results = [
                 DownloadResult(link, DownloadOutcome.SKIPPED) for link in known_links
-            ]  # Count the skipped PDFs in the totals.
+            ]  # Count skips.
             results += await downloader.download_batch(
                 new_links, target.name
-            )  # Download only what is new.
+            )  # Download new ones.
             failed_links = [
                 result.link
                 for result in results
                 if result.outcome is DownloadOutcome.FAILED
-            ]  # Links that failed.
-            if failed_links:  # Retry while the signed links are still fresh.
+            ]  # Failures.
+            if failed_links:  # Retry while links are fresh.
                 logger.info(
                     "Retrying %d failed downloads from this %s while their links are still valid.",
                     len(failed_links),
                     batch_label,
-                )  # Explain the retry.
+                )  # Explain.
                 retry_results = await downloader.download_batch(
                     failed_links, target.name
                 )  # Second attempt.
@@ -1270,18 +1117,18 @@ async def crawl_target(
                     result
                     for result in results
                     if result.outcome is not DownloadOutcome.FAILED
-                ] + retry_results  # Replace the failures with the retry outcomes.
-            statistics.record_results(results)  # Add this batch to the totals.
+                ] + retry_results  # Replace failures.
+            statistics.record_results(results)  # Add to totals.
             downloaded_count, skipped_count, failed_count = count_outcomes(
                 results
-            )  # Tally the batch.
-            logger.info(  # Batch summary line.
+            )  # Batch tally.
+            logger.info(  # Batch summary.
                 "Finished %s %d in %s: %d downloaded, %d skipped (already downloaded), %d failed. Totals: found=%d downloaded=%d (%s) skipped=%d failed=%d",  # Format.
                 batch_label,
                 batch_number,
                 format_duration(
                     time.monotonic() - batch_started_at
-                ),  # Batch label, number and duration.
+                ),  # Label, number, duration.
                 downloaded_count,
                 skipped_count,
                 failed_count,  # Batch counts.
@@ -1289,29 +1136,35 @@ async def crawl_target(
                 statistics.downloaded,
                 format_bytes(statistics.bytes_downloaded),
                 statistics.skipped,
-                statistics.failed,  # Running totals.
+                statistics.failed,  # Totals.
             )  # End of the log call.
-            if target.mode == MODE_SCROLL:  # Infinite-scroll target.
+            if target.mode == MODE_SCROLL:  # Infinite scroll.
                 links = await scroll_for_more(
                     page, seen_keys, settings
-                )  # Scroll down and wait for the next batch.
-                if not links:  # Nothing new arrived.
+                )  # Wait for more.
+                if not links:  # Nothing new after all attempts.
                     logger.info(
-                        "Scrolling complete after %d batches.", batch_number
-                    )  # No more items.
+                        "COMPLETED: no new data was found after scrolling to the bottom %d times.",
+                        settings.scroll_idle_rounds,
+                    )  # Final message.
+                    logger.info(
+                        "Batches processed: %d, new PDFs downloaded: %d.",
+                        batch_number,
+                        statistics.downloaded,
+                    )  # Totals.
                     break  # Leave the loop.
-            else:  # Paginated target.
-                if not await go_to_next_page(page, links, settings):  # Try to move on.
+            else:  # Paginated.
+                if not await go_to_next_page(page, links, settings):  # No next page.
                     logger.info(
                         "Pagination complete after %d pages.", batch_number
-                    )  # No more pages.
+                    )  # Report.
                     break  # Leave the loop.
-                links = await collect_pdf_links(page)  # Read the new page's PDF links.
-            batch_number += 1  # We are on the next page or batch now.
-        return statistics  # Give the totals back to the caller.
-    finally:  # Runs on success and on error.
-        statistics.finish()  # Freeze the duration.
-        await context.close()  # Always release the browser context.
+                links = await collect_pdf_links(page)  # Read the new page.
+            batch_number += 1  # Next batch.
+        return statistics  # Hand back totals.
+    finally:  # On success or error.
+        statistics.finish()  # Freeze duration.
+        await context.close()  # Release the context.
 
 
 def log_run_summary(
@@ -1320,101 +1173,83 @@ def log_run_summary(
     manifest: DownloadManifest,
     run_started_at: float,
 ) -> None:  # Final report.
-    logger.info("=" * 78)  # Visual separator.
+    logger.info("=" * 78)  # Separator.
     logger.info(
         "RUN SUMMARY (total time %s)",
         format_duration(time.monotonic() - run_started_at),
-    )  # Heading with the total duration.
-    for statistics in all_statistics:  # One line per crawled target.
-        logger.info("THIS RUN  %s", statistics.describe())  # Totals for this run.
+    )  # Heading.
+    for statistics in all_statistics:  # Each crawled target.
+        logger.info("THIS RUN  %s", statistics.describe())  # This run's totals.
     for (
         target_name,
         status,
         count,
         total_bytes,
-    ) in database.summary_rows():  # What the database holds overall.
+    ) in database.summary_rows():  # Database totals.
         logger.info(
             "DATABASE  %-9s %-7s %6d PDFs %10s",
             target_name,
             status,
             count,
             format_bytes(total_bytes),
-        )  # One line per group.
-    for (
-        target_name,
-        count,
-    ) in manifest.count_by_target().items():  # What the manifest holds overall.
-        logger.info(
-            "MANIFEST  %-9s %6d PDFs known", target_name, count
-        )  # One line per target.
-    logger.info("=" * 78)  # Visual separator.
+        )  # Per group.
+    for target_name, count in manifest.count_by_target().items():  # Manifest totals.
+        logger.info("MANIFEST  %-9s %6d PDFs known", target_name, count)  # Per target.
+    logger.info("=" * 78)  # Separator.
 
 
 async def run(
     settings: ScraperSettings, selected_targets: list[TargetConfig]
-) -> int:  # Run the chosen targets and return an exit code.
-    run_started_at = time.monotonic()  # For the total duration.
-    database = PdfDatabase(settings.database_path)  # Open the database file.
-    database.initialise()  # Create or upgrade the table.
-    manifest = DownloadManifest(
-        settings.manifest_path
-    )  # Bind the manifest to its file.
-    manifest.load()  # Load the list of already-downloaded PDFs (works even if the database is missing).
-    seed_manifest_from_database(
-        database, manifest
-    )  # Merge in anything the database knows that the manifest does not.
-    logger.info(  # Start-up banner.
-        "Starting: targets=%s | headless=%s | database=%s | manifest=%s | concurrency=%d",  # Format.
-        ", ".join(target.name for target in selected_targets),
+) -> int:  # Run targets, return exit code.
+    run_started_at = time.monotonic()  # Total timer.
+    database = PdfDatabase(settings.database_path)  # Open database.
+    database.initialise()  # Create or upgrade table.
+    manifest = DownloadManifest(settings.manifest_path)  # Bind manifest.
+    manifest.load()  # Load known PDFs.
+    seed_manifest_from_database(database, manifest)  # Merge database entries.
+    target_names = ", ".join(
+        target.name for target in selected_targets
+    )  # Names for the banner.
+    logger.info(
+        "Starting: targets=%s | headless=%s | database=%s | manifest=%s | concurrency=%d",
+        target_names,
         settings.headless,
         settings.database_path,
         settings.manifest_path,
-        settings.download_concurrency,  # Values.
-    )  # End of the banner.
+        settings.download_concurrency,
+    )  # Banner.
     exit_code = 0  # Assume success.
-    all_statistics: list[TargetStatistics] = []  # Results for the final summary.
-    try:  # Always compact the manifest and print the summary.
+    all_statistics: list[TargetStatistics] = []  # For the summary.
+    try:  # Always compact and summarise.
         async with async_playwright() as playwright_instance:  # Start Playwright.
-            browser = await playwright_instance.chromium.launch(  # Launch Chromium.
-                headless=settings.headless,  # False = show the window.
+            browser = await playwright_instance.chromium.launch(
+                headless=settings.headless,
                 args=[
                     "--start-maximized",
                     "--disable-blink-features=AutomationControlled",
-                ],  # Open maximized and hide the automation flag.
-            )  # End of launch.
-            try:  # Make sure the browser is always closed.
-                for (
-                    target
-                ) in selected_targets:  # Process each requested target in turn.
-                    token = current_target_name.set(
-                        target.name
-                    )  # Tag log lines with this target.
-                    try:  # One target failing should not stop the others.
+                ],
+            )  # Launch.
+            try:  # Always close the browser.
+                for target in selected_targets:  # Each target in turn.
+                    token = current_target_name.set(target.name)  # Tag log lines.
+                    try:  # One failure must not stop the others.
                         statistics = await crawl_target(
                             browser, database, manifest, settings, target
-                        )  # Crawl it.
-                        all_statistics.append(statistics)  # Keep it for the summary.
-                        logger.info(
-                            "DONE: %s", statistics.describe()
-                        )  # Log the final totals.
-                    except (
-                        Exception
-                    ):  # Anything unexpected, including the empty-listing error.
-                        logger.exception(
-                            "Target failed."
-                        )  # Log with the full traceback.
-                        exit_code = 1  # Remember that something failed.
-                    finally:  # Always restore the log tag.
+                        )  # Crawl.
+                        all_statistics.append(statistics)  # Keep for summary.
+                        logger.info("DONE: %s", statistics.describe())  # Final totals.
+                    except Exception:  # Unexpected error.
+                        logger.exception("Target failed.")  # Log traceback.
+                        exit_code = 1  # Mark failure.
+                    finally:  # Restore the tag.
                         current_target_name.reset(token)  # Back to "-".
             finally:  # Cleanup.
                 await browser.close()  # Close Chromium.
     finally:  # Runs even on Ctrl+C.
-        manifest.compact()  # Rewrite the manifest sorted and atomically.
-        log_run_summary(
-            all_statistics, database, manifest, run_started_at
-        )  # Print the report.
-        database.close()  # Close the database.
-    return exit_code  # 0 if everything worked, 1 otherwise.
+        manifest.compact()  # Rewrite the manifest.
+        log_run_summary(all_statistics, database, manifest, run_started_at)  # Report.
+        database.close()  # Close database.
+    return exit_code  # 0 = success.
 
 
 # --------------------------------------------------------------------------- #
@@ -1425,41 +1260,33 @@ def parse_arguments(
 ) -> argparse.Namespace:  # Read the command line.
     parser = argparse.ArgumentParser(
         description="Download Hikvision resource-center PDFs into a SQLite database."
-    )  # Create the parser.
+    )  # Parser.
     parser.add_argument(
         "target",
         nargs="?",
         choices=list(TARGETS),
-        help="optional: products (pagination) or solutions (infinite scroll); omit to run products, then solutions",
-    )  # The only argument: which single target (omit it to run both).
+        help="optional: products or solutions; omit to run both",
+    )  # One argument.
     return parser.parse_args(argument_list)  # Parse and return.
 
 
-def main(
-    argument_list: list[str] | None = None,
-) -> int:  # Program entry point; returns the exit code.
-    arguments = parse_arguments(argument_list)  # Read the command line.
-    settings = (
-        ScraperSettings()
-    )  # All other values come from the defaults in ScraperSettings.
-    configure_logging(
-        settings.verbose
-    )  # Set up logging first so everything else can log.
+def main(argument_list: list[str] | None = None) -> int:  # Entry point.
+    arguments = parse_arguments(argument_list)  # Read arguments.
+    settings = ScraperSettings()  # Default settings.
+    configure_logging(settings.verbose)  # Set up logging first.
     selected_targets = (
         list(TARGETS.values())
         if arguments.target is None
         else [TARGETS[arguments.target]]
-    )  # No argument: every target in order (products, then solutions).
-    try:  # Allow a clean stop with Ctrl+C.
-        return asyncio.run(
-            run(settings, selected_targets)
-        )  # Run the async program and return its exit code.
-    except KeyboardInterrupt:  # The user pressed Ctrl+C.
+    )  # Which targets.
+    try:  # Allow a clean Ctrl+C.
+        return asyncio.run(run(settings, selected_targets))  # Run and return exit code.
+    except KeyboardInterrupt:  # User pressed Ctrl+C.
         logger.warning(
             "Interrupted. Everything downloaded so far is already saved; run again to resume."
-        )  # Reassure: each PDF is committed as it finishes.
-        return 130  # Conventional exit code for Ctrl+C.
+        )  # Reassure.
+        return 130  # Conventional Ctrl+C code.
 
 
-if __name__ == "__main__":  # Only run when executed directly.
-    sys.exit(main())  # Run and pass the exit code to the shell.
+if __name__ == "__main__":  # Only when executed directly.
+    sys.exit(main())  # Pass the exit code to the shell.
